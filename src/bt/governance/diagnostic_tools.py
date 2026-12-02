@@ -16,6 +16,7 @@ TOOLS = {
     "event_support_v1": ["event_support_planning.py", "data_requirements.py"],
     "requirements_feasibility_v1": ["requirements_feasibility.py", "data_requirements.py", "event_support_planning.py"],
     "residual_calibration_v1": ["residual_bootstrap.py", "design_adequacy.py", "calibration_consistency.py", "method_assurance.py", "data_requirements.py"],
+    "reproducibility_fixtures_v1": ["reproducibility_fixtures.py", "data_requirements.py"],
 }
 DGPS = {"iid_null_v1": (0., False), "ar_null_v1": (.6, False), "iid_shift_v1": (0., True)}
 
@@ -142,6 +143,9 @@ def run_diagnostic(request, *, runtime_source_commit, evidence_catalog, disabled
                           'requires_engineering_approval': True, 'assessment': assessment}
             else:
                 result = _calibrate(payload, request["subject_digest"], runtime_source_commit)
+        elif tool == 'reproducibility_fixtures_v1':
+            from bt.governance.reproducibility_fixtures import reproducibility_fixtures
+            result = reproducibility_fixtures(payload)
         elif tool == "event_support_v1":
             _fields(payload, ("specification", "requirements", "scientific_plan"))
             result = assess_event_support(**payload)
