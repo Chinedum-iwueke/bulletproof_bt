@@ -23,6 +23,17 @@ def codes(a, e):
     return {f['code'] for f in assess_assurance(a, e)[0]}
 
 
+def test_complete_referenced_definition_exceeds_old_prose_cap():
+    a, e = fixture()
+    old_digest = next(iter(e))
+    document = deepcopy(e[old_digest])
+    document['primitive'] = 'Complete primitive and all boundary cases. ' * 200
+    new_digest = fingerprint(document)
+    for node in a['definitions']:
+        node['evidence_digest'] = new_digest
+    assert assess_assurance(a, {new_digest: document}) == ([], {'statistic_evaluation': 50})
+
+
 def test_resolved_contract_returns_dimensioned_totals_not_authority():
     a, e = fixture()
     assert assess_assurance(a, e) == ([], {'statistic_evaluation': 50})

@@ -43,6 +43,8 @@ def experiment_errors(experiment):
 
 def assess_consistency(experiment, design, calibration):
     """Return actionable findings, never invent experiment facts from prose."""
+    from bt.governance.definition_resources import require_definition_resources
+    require_definition_resources({"experiment": experiment, "design": design, "calibration": calibration})
     errors = experiment_errors(experiment)
     if errors:
         return [{'code': 'invalid_frozen_experiment', 'path': 'experiment',
@@ -83,7 +85,7 @@ def assess_consistency(experiment, design, calibration):
             fail('incomplete_scenario', path, 'Supply families, cells, joint law, parameterization, estimator, seeds and outputs.')
             continue
         for field in ('joint_generation', 'null_or_effect', 'estimator_application', 'seed_schedule', 'outputs', 'event_rate_assumption'):
-            if not isinstance(scenario[field], str) or not 20 <= len(scenario[field].strip()) <= 4000:
+            if not isinstance(scenario[field], str) or len(scenario[field].strip()) < 20:
                 fail('missing_generation_rule', path+'.'+field, 'Specify a bounded reproducible rule, not just a scenario label.')
         if scenario['event_rate_mode'] not in ('registered', 'sensitivity'):
             fail('event_rate_mode', path, 'Declare registered event rates or an explicit sensitivity assumption.')

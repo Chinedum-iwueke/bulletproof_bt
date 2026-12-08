@@ -41,7 +41,7 @@ def test_binding_or_input_failure_precedes_calculation(change):
     if change == 'source': request['source_commit'] = 'a'*40
     if change == 'evidence': catalog[next(iter(catalog))]['claim'] = 'changed'
     if change == 'missing': catalog = {}
-    if change == 'oversize': request['payload']['estimand'] = 'x'*262145
+    if change == 'oversize': request['payload']['estimand'] = 'x'*(3*1048576+1)
     with pytest.raises(RequirementsError): run(request, catalog)
 
 

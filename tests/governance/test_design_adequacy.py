@@ -21,6 +21,17 @@ def assess(c):
     return assess_design_adequacy(c, subject_digest="b"*64, source_commit="c"*40)
 
 
+def test_complete_prose_is_not_rejected_by_legacy_character_limit():
+    value = contract()
+    value['dependence_assumptions'] = 'Explicit dependency definition. ' * 300
+    before = deepcopy(value)
+    assert assess(value)['scientific_certification'] is False
+    assert value == before
+    value['dependence_assumptions'] = 'x' * (3 * 1048576)
+    with pytest.raises(RequirementsError, match='partition or retrieve'):
+        assess(value)
+
+
 def test_complete_contract_is_not_scientific_approval():
     result = assess(contract())
     assert result == assess(contract())

@@ -38,6 +38,14 @@ def test_different_experiment_shapes_are_not_btc_or_bootstrap_constants(count, r
     assert (experiment, design, calibration) == before
 
 
+def test_complete_scenario_prose_is_preserved():
+    experiment, design, calibration = experiment_fixture()
+    design['scenarios'][0]['joint_generation'] = 'A complete generative definition. ' * 300
+    before = deepcopy(design)
+    assert assess_consistency(experiment, design, calibration) == []
+    assert design == before
+
+
 @pytest.mark.parametrize('defect,code', [
     ('family','family_mismatch'), ('missing_cell','missing_cells'),
     ('duplicate_cell','cell_binding'), ('arithmetic','event_arithmetic'),

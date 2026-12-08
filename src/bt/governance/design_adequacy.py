@@ -11,6 +11,8 @@ MAX_DECLARED_WORK_UNITS = 10**15
 
 def assess_design_adequacy(contract, *, subject_digest, source_commit, evidence_catalog=None):
     """Validate a bounded proposed calibration contract without running it."""
+    from bt.governance.definition_resources import require_definition_resources
+    require_definition_resources(contract)
     if not isinstance(subject_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", subject_digest):
         raise RequirementsError("exact subject digest required")
     if not isinstance(source_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", source_commit):
@@ -31,15 +33,15 @@ def assess_design_adequacy(contract, *, subject_digest, source_commit, evidence_
     if assured and not structured:
         raise RequirementsError('assured design requires a frozen experiment')
     for name in fields - {"schema_version", "meaningful_effect", "calibration", 'experiment', 'calibration_design', 'assurance'}:
-        if not isinstance(contract[name], str) or not 1 <= len(contract[name].strip()) <= 4000:
-            raise RequirementsError("missing or oversized design statement: " + name)
+        if not isinstance(contract[name], str) or not contract[name].strip():
+            raise RequirementsError("missing design statement: " + name)
     effect = contract["meaningful_effect"]
     if not isinstance(effect, dict) or set(effect) != {"value", "units", "justification", "evidence_digests"}:
         raise RequirementsError("explicit effect value, units and justification required")
     if type(effect["value"]) not in {int, float} or not math.isfinite(effect["value"]) or effect["value"] <= 0:
         raise RequirementsError("effect must be finite and positive")
     for name in ("units", "justification"):
-        if not isinstance(effect[name], str) or not 1 <= len(effect[name].strip()) <= 4000:
+        if not isinstance(effect[name], str) or not effect[name].strip():
             raise RequirementsError("effect units and justification required")
     refs = effect["evidence_digests"]
     if not isinstance(refs, list) or not 1 <= len(refs) <= 16 or any(

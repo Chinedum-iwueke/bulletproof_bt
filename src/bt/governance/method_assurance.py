@@ -6,6 +6,8 @@ from bt.governance.data_requirements import fingerprint
 
 
 def assess_assurance(assurance, evidence):
+    from bt.governance.definition_resources import require_definition_resources
+    require_definition_resources(assurance)
     findings = []
 
     def fail(code, path, message):
@@ -41,7 +43,7 @@ def assess_assurance(assurance, evidence):
             fail('invalid_dependencies', path, 'Primitives have no dependencies; derived definitions require unique dependencies.')
         digest, pointer = node['evidence_digest'], node['pointer']
         if node['statement'] is not None:
-            if (not isinstance(node['statement'], str) or not 1 <= len(node['statement'].strip()) <= 4000
+            if (not isinstance(node['statement'], str) or not node['statement'].strip()
                     or digest is not None or pointer is not None):
                 fail('ambiguous_definition', path, 'Supply one inline definition OR one evidence reference, never both.')
             continue
@@ -62,7 +64,8 @@ def assess_assurance(assurance, evidence):
                     value = value[int(key)]
                 else:
                     value = value[key]
-            if not isinstance(value, str) or not 1 <= len(value.strip()) <= 4000:
+            require_definition_resources(value)
+            if not isinstance(value, str) or not value.strip():
                 raise ValueError('not a bounded definition statement')
         except (KeyError, IndexError, TypeError, ValueError):
             fail('unresolved_definition', path, 'Reference must resolve to a nonempty bounded definition statement.')

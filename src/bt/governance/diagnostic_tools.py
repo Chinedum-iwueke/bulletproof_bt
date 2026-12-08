@@ -112,7 +112,8 @@ def run_diagnostic(request, *, runtime_source_commit, evidence_catalog, disabled
         size = len(json.dumps([request, evidence_catalog], allow_nan=False).encode())
     except (ValueError, TypeError, RecursionError) as exc:
         raise RequirementsError("invalid diagnostic JSON") from exc
-    if size > 262144:
+    from bt.governance.scientific_packet import STORAGE_BYTES
+    if size > STORAGE_BYTES:
         raise RequirementsError("diagnostic input exceeds bound")
     if not isinstance(evidence_catalog, dict) or len(evidence_catalog) > 16:
         raise RequirementsError("invalid evidence catalog")
