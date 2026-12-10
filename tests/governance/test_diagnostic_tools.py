@@ -25,6 +25,40 @@ def run(request, catalog, **kwargs):
     return run_diagnostic(request, runtime_source_commit=SOURCE, evidence_catalog=catalog, **kwargs)
 
 
+@pytest.mark.parametrize('count', [19, 300, 1024])
+def test_resource_contract_retains_large_catalog(count):
+    from copy import deepcopy
+    request, catalog = setup()
+    for i in range(count - 1):
+        document = {'retained_evidence': i}
+        catalog[fingerprint(document)] = document
+    before = deepcopy(catalog)
+    receipt = run(request, catalog)
+    assert receipt['evidence_catalog_digest'] == fingerprint(before)
+    assert catalog == before
+
+
+@pytest.mark.parametrize('kind', ['count', 'document', 'envelope', 'hash'])
+def test_resource_contract_rejects_without_dropping_evidence(kind):
+    from copy import deepcopy
+    request, catalog = setup()
+    if kind == 'count':
+        for i in range(1024):
+            document = {'retained_evidence': i}
+            catalog[fingerprint(document)] = document
+    elif kind == 'document':
+        document = {'text': 'x' * 1048576}
+        catalog[fingerprint(document)] = document
+    elif kind == 'envelope':
+        request['payload']['large'] = 'x' * (3 * 1048576)
+    else:
+        catalog[next(iter(catalog))]['changed'] = True
+    before = deepcopy(catalog)
+    with pytest.raises(RequirementsError):
+        run(request, catalog)
+    assert catalog == before
+
+
 def test_receipt_reproducibility_and_evidence_binding():
     request, catalog = setup()
     receipt = run(request, catalog)

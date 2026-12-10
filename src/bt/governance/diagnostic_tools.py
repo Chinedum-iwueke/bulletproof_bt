@@ -108,18 +108,11 @@ def run_diagnostic(request, *, runtime_source_commit, evidence_catalog, disabled
         raise RequirementsError("diagnostic source mismatch")
     if not isinstance(request["subject_digest"], str) or not re.fullmatch(r"[a-f0-9]{64}", request["subject_digest"]):
         raise RequirementsError("invalid subject binding")
+    from bt.governance.diagnostic_resources import validate_resources
     try:
-        size = len(json.dumps([request, evidence_catalog], allow_nan=False).encode())
+        validate_resources(request, evidence_catalog)
     except (ValueError, TypeError, RecursionError) as exc:
-        raise RequirementsError("invalid diagnostic JSON") from exc
-    from bt.governance.scientific_packet import STORAGE_BYTES
-    if size > STORAGE_BYTES:
-        raise RequirementsError("diagnostic input exceeds bound")
-    if not isinstance(evidence_catalog, dict) or len(evidence_catalog) > 16:
-        raise RequirementsError("invalid evidence catalog")
-    for digest, document in evidence_catalog.items():
-        if fingerprint(document) != digest:
-            raise RequirementsError("evidence content digest mismatch")
+        raise RequirementsError(str(exc)) from exc
     tool, payload = request["tool"], request["payload"]
     if not isinstance(tool, str) or not 1 <= len(tool) <= 100:
         raise RequirementsError("invalid tool identifier")
