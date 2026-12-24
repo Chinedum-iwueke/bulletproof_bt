@@ -11,6 +11,52 @@ import pandas as pd
 from scripts import disc010_followup as base
 
 
+def episodes(data, trial, step, summarize):
+    """Select by predictor only; leave both labels and entire control windows disjoint."""
+    day = pd.Timedelta(days=1)
+    week = 7 * day
+    horizon = step * trial["target_horizon_bars"]
+    history = step * trial["lookback_bars"]
+    missing = {"pairs": [], "status": "missing_analogue"}
+    if data.empty or horizon >= week or not data.index.to_series().diff().dropna().eq(step).all():
+        return missing
+    train_end = data.index[0] + 30 * day
+    x = data.x.abs()
+    train = x[x.index < train_end]
+    if len(train) * step < 30 * day:
+        return missing
+    cutoff = float(train.quantile(trial["tail_quantile"]))
+    trigger = float(train.quantile(0.99))
+    if not np.isfinite([trigger, cutoff]).all() or trigger <= cutoff:
+        return missing
+    pairs = []
+    left = train_end
+    eligible = x[(x >= trigger) & (x.shift() < trigger)]
+    for at in eligible.index:
+        if at - week - history < left:
+            continue
+        if at + week > data.index[-1] + step:
+            break
+
+        def window(start):
+            rows = (x.index >= start) & (x.index + horizon < start + week)
+            return summarize(data.effect[rows & (x >= cutoff)])
+
+        pairs.append({
+            "at": at.isoformat(),
+            "before": window(at - week),
+            "after": window(at),
+        })
+        left = at + week
+        if len(pairs) == 4:
+            break
+    supported = sum(
+        all(p[side]["mean_signed_return"] is not None for side in ("before", "after"))
+        for p in pairs
+    )
+    return {"pairs": pairs, "status": "measured" if supported >= 2 else "missing_analogue"}
+
+
 def measure(frame, baseline, start, stop, step, method):
     trial = baseline["contract"]
     horizon = trial["target_horizon_bars"]
@@ -36,7 +82,9 @@ def measure(frame, baseline, start, stop, step, method):
             "mean_signed_return": float(values.mean()) if supported else None,
         }
 
-    if method == "reverse_pair":
+    if method == "disjoint_episodes_v1":
+        result = episodes(data, trial, step, summarize)
+    elif method == "reverse_pair":
         result = {"reverse": summarize(tail), "cutoff": float(cutoff)}
     elif method == "overlap_phases":
         if not 2 <= horizon <= 12:
