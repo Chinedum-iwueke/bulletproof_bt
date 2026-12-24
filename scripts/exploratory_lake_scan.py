@@ -17,6 +17,15 @@ from bt.institutional.receipt import digest, verify_receipt
 FOLDS = 4
 PENALTY = 0.01
 MIN_ROWS = 200
+BOOST = {
+    "max_iter": 60,
+    "max_leaf_nodes": 7,
+    "min_samples_leaf": 50,
+    "learning_rate": 0.05,
+    "l2_regularization": 1.0,
+    "early_stopping": False,
+    "random_state": 0,
+}
 
 
 def file_hash(path):
@@ -116,7 +125,16 @@ def ridge(train, test, y):
     return y.mean() + (test - center) / scale @ weights
 
 
-def walk(source, target, start, stop, step, absolute):
+def boosted(train, test, y):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    from threadpoolctl import threadpool_limits
+
+    with threadpool_limits(limits=1):
+        return HistGradientBoostingRegressor(**BOOST).fit(train, y).predict(test)
+
+
+def walk(source, target, start, stop, step, absolute, *, model="ridge"):
+    predict = {"ridge": ridge, "boost": boosted}[model]
     future = target.ret.shift(-1)
     label = future.abs() if absolute else future
     data = pd.concat(
@@ -144,7 +162,7 @@ def walk(source, target, start, stop, step, absolute):
         loss = {}
         predictions = {}
         for name, cols in (("own", target.columns), ("cross", data.columns[:-1])):
-            pred = ridge(train[cols].to_numpy(), test[cols].to_numpy(), y)
+            pred = predict(train[cols].to_numpy(), test[cols].to_numpy(), y)
             if absolute:
                 pred = np.maximum(0, pred)
             loss[name] = float(np.mean((actual - pred) ** 2))
@@ -181,7 +199,19 @@ def walk(source, target, start, stop, step, absolute):
     }
 
 
-def scan(run, root):
+def scan(run, root, *, model="ridge"):
+    if model == "boost":
+        import sklearn
+
+        metadata = {
+            "version": "exploratory-boost-v1",
+            "sklearn": sklearn.__version__,
+            "parameters": BOOST,
+        }
+    elif model == "ridge":
+        metadata = {"version": "exploratory-ridge-v1", "penalty": PENALTY}
+    else:
+        raise ValueError("Unknown model family")
     spec, bindings, parent, start, stop = bound_inputs(run)
     frame = spec["research_timeframe"]
     step = pd.Timedelta(minutes=timeframe_minutes(frame))
@@ -192,7 +222,13 @@ def scan(run, root):
     for source, target in itertools.permutations(sorted(features), 2):
         for absolute in (False, True):
             metrics = walk(
-                features[source], features[target], start, stop, step, absolute
+                features[source],
+                features[target],
+                start,
+                stop,
+                step,
+                absolute,
+                model=model,
             )
             rows.append(
                 {
@@ -203,7 +239,7 @@ def scan(run, root):
                 }
             )
     return {
-        "version": "exploratory-ridge-v1",
+        **metadata,
         "dataset_digest": parent["dataset_digest"],
         "bar_builder_hash": file_hash(
             Path(__file__).resolve().parents[1]
@@ -221,7 +257,6 @@ def scan(run, root):
         "horizon_bars": 1,
         "start": start.isoformat(),
         "stop_exclusive": stop.isoformat(),
-        "penalty": PENALTY,
         "features": list(next(iter(features.values())).columns),
         "trials": rows,
         "scope": "Exploration only; dependent comparisons, no significance or novelty claims.",
@@ -235,9 +270,10 @@ if __name__ == "__main__":
     parser.add_argument("run", type=Path)
     parser.add_argument("data_root", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--model", choices=("ridge", "boost"), default="ridge")
     args = parser.parse_args()
     os.umask(0o077)
-    report = scan(args.run, args.data_root)
+    report = scan(args.run, args.data_root, model=args.model)
     with args.output.open("x") as out:
         json.dump(report, out, indent=2, allow_nan=False)
     print(len(report["trials"]), "development comparisons", digest(report))

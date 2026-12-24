@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+lake-scan = ["scikit-learn==1.7.2"]
 dev = [
   "jsonschema>=4.25,<5",
   "pytest>=9,<10",

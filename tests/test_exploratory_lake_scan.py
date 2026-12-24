@@ -25,6 +25,25 @@ def test_expanding_ridge_recovers_lag_and_does_not_see_future():
     assert run()["folds"][:3] == r["folds"][:3]
 
 
+def test_boost_finds_nonlinear_lag_without_looking_ahead():
+    pytest.importorskip("sklearn")
+    rng = np.random.default_rng(57)
+    idx = pd.date_range("2025-01-01", periods=4800, freq="5min", tz="UTC")
+    x = pd.DataFrame({"ret": rng.normal(size=len(idx))}, index=idx)
+    y = x.shift(1).pow(2) + rng.normal(size=(len(idx), 1)) * 0.15
+
+    def run(model):
+        return walk(x, y, idx[0], idx[-1], pd.Timedelta(minutes=5), False, model=model)
+
+    linear = run("ridge")
+    nonlinear = run("boost")
+    assert nonlinear["folds_improved"] == 4
+    assert nonlinear["relative_mse_reduction"] > linear["relative_mse_reduction"] + 0.5
+    x.iloc[-300:] = -100
+    y.iloc[-300:] = 100
+    assert run("boost")["folds"][:3] == nonlinear["folds"][:3]
+
+
 def test_gap_is_not_a_return_and_insufficient_support_abstains():
     index = pd.date_range("2025-01-01", periods=100, freq="5min", tz="UTC")
     bars = pd.DataFrame(
