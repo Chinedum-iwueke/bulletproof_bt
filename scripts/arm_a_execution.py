@@ -45,7 +45,16 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=("register", "submit", "watch", "pending", "ack", "reconcile")
+        "action",
+        choices=(
+            "preflight",
+            "register",
+            "submit",
+            "watch",
+            "pending",
+            "ack",
+            "reconcile",
+        ),
     )
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -71,8 +80,18 @@ def main():
             ("feed", "SIGNING"),
         )
     }
+    if config["contract"]["terms"].get("experiment"):
+        keys["experiment"] = (
+            Path(os.environ["ARM_A_EXPERIMENT_KEY_FILE"]).read_bytes().strip()
+        )
     book = PaperBook(path, keys=keys, **config)
-    if args.action == "watch":
+    if args.action == "preflight":
+        if (path.parent / "STOP").exists():
+            raise ValueError("Pilot stopped")
+        frame = json.loads((path.parent / "frame.json").read_text())
+        exam = json.loads((path.parent / "exam.json").read_text())
+        print(json.dumps(book.preflight(frame, exam, millis())))
+    elif args.action == "watch":
         while True:
             monitor(book, path.parent, millis())
             time.sleep(0.1)
@@ -80,7 +99,7 @@ def main():
         keys["authority"] = (
             Path(os.environ["ARM_A_AUTHORITY_KEY_FILE"]).read_bytes().strip()
         )
-        if len(set(keys.values())) != 4:
+        if len(set(keys.values())) != len(keys):
             raise ValueError("Distinct keys required")
         bundle = json.loads(Path(os.environ["ARM_A_TRUSTED_INPUT"]).read_text())
         approval = bundle["approval"]

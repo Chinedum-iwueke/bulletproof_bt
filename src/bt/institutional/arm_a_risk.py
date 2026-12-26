@@ -48,6 +48,32 @@ def mac(key, value):
     return hmac.digest(key, value.encode(), "sha256").hex()
 
 
+def experimental_admission(contract, token, keys, commit):
+    terms = contract["terms"]
+    exp = terms.get("experiment")
+    key = keys.get("experiment")
+    if (
+        not exp
+        or exp["version"] != "arm-a-experiment/v1"
+        or not key
+        or any(key == v for k, v in keys.items() if k != "experiment")
+        or not isinstance(token, str)
+        or not hmac.compare_digest(
+            mac(key, "arm-a-experiment/v1:" + digest(contract)), token
+        )
+        or exp["source_commit"] != commit
+        or terms["model"] != "codex"
+        or exp["protection"] != "reduce_at_touch"
+        or contract["mode"] != "paper_only"
+        or terms["paper_risk"]["max_orders"] != 1
+        or exp["cohort"] not in ("generalist", "architect", "self_managed")
+        or (exp["cohort"] == "architect") != bool(exp.get("policy"))
+        or (exp["cohort"] == "self_managed" and exp.get("challenge"))
+    ):
+        raise ValueError("invalid_experiment")
+    return digest(["arm-a-experiment/v1", token])
+
+
 def verify_frame(frame, key, commit):
     doc = frame["receipt"]
     if (
@@ -99,8 +125,11 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
         raise ValueError("qualification_mismatch")
     qualify(env, ctx["exam"], policy, row, now)
     account = ctx["account"]
-    deps = ctx["dependencies"]
-    check_dependencies(deps, ctx["portfolio"], policy["candidate"], now)
+    exp = terms.get("experiment")
+    autonomous = exp and exp["cohort"] == "self_managed"
+    if not exp:
+        deps = ctx["dependencies"]
+        check_dependencies(deps, ctx["portfolio"], policy["candidate"], now)
     symbol = row["symbol"]
     if (
         account["portfolio"] != policy["portfolio"]
@@ -205,6 +234,9 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
         positive(terms["max_hold_seconds"])
         / (positive(env["funding_interval_hours"]) * 3600)
     ).to_integral_value(rounding=ROUND_CEILING) + 1
+    if autonomous:
+        # Only current margin, entry/exit fees and the next funding charge.
+        periods = 1
     costs = gross * (positive(env["fee_rate"]) * 2 + funding * periods)
     loss = gross * adverse + costs
     tiers = env["tiers"]
@@ -215,6 +247,10 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
         * max(positive(t["maintenance_margin_rate"]) for t in tiers)
     )
     headroom = balance - loss - maintenance
+    if exp and exp.get("policy"):
+        max_gross = min(
+            max_gross, balance * positive(exp["policy"]["allocation_bps"]) / 10000
+        )
     metrics.update(
         requested=str(notional),
         gross=str(gross),
@@ -248,8 +284,40 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
                 "aggregate_tier_unknown",
             ),
         ]:
+            if autonomous and reason in {
+                "daily_stop",
+                "rolling_stop",
+                "loss_budget",
+                "liquidation_buffer",
+            }:
+                continue
             if condition:
                 failures.append(reason)
+    if exp:
+        if qty % positive(lot["qtyStep"]) or price % tick:
+            failures.append("venue_increment")
+        if other or pending or pending_exit or reserved or account["orders"]:
+            failures.append("nonisolated_book")
+        if not intent.reduce_only:
+            if account["incidents"]:
+                failures.append("critical_incident")
+            if (
+                exp.get("policy")
+                and loss
+                > balance * positive(exp["policy"]["stressed_loss_bps"]) / 10000
+            ):
+                failures.append("architect_loss_limit")
+        # Domain-specific evidence only. Never mint a RISK or PORT receipt here.
+        metrics["venue_receipt"] = digest(["paper-venue/v1", env, row, vars(intent)])
+        metrics["risk_receipt"] = digest(
+            ["paper-check/v1", policy, account, metrics, failures]
+        )
+        return dict(
+            symbol=symbol,
+            quantity=str(qty),
+            exit=intent.reduce_only,
+            notional=str(notional),
+        )
     dataset = ctx["frame"]["receipt"]["dataset_digest"]
     venue = venue_rule_receipt(
         stress_receipt=ProducerReceipt(**deps["RISK-001"]),
@@ -388,6 +456,15 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
     ctx = context
     contract = approval["proposal"]
     mandate = digest(contract)
+    experimental = None
+    if contract["terms"].get("experiment"):
+        if "dependencies" in ctx or "portfolio" in ctx:
+            raise ValueError("mixed_admission")
+        experimental = experimental_admission(
+            contract, approval.get("admission"), keys, ctx["commit"]
+        )
+    elif "admission" in approval:
+        raise ValueError("mixed_admission")
     authority = mandate + ctx["frame"]["receipt"]["receipt_digest"]
     if contract["terms"]["model"] == "codex":
         binding = {
@@ -463,7 +540,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             registration = json.loads(row[0])
             if (
                 registration["mandate"] != mandate
-                or registration["dossier"] != ctx["portfolio"]["dossier_digest"]
+                or registration["dossier"]
+                != (experimental or ctx["portfolio"]["dossier_digest"])
                 or registration["policy"]["source_commit"] != ctx["commit"]
                 or digest(registration["policy"]) != policy["candidate"]
             ):
@@ -473,6 +551,38 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 (portfolio,),
             ).fetchone()
             state = json.loads(previous[0]) if previous else None
+            if experimental:
+                # No external deposit or optimistic valuation can replenish losses.
+                cash = positive(contract["registration"]["virtual_usdt_cents"]) / 100
+                if state:
+                    cash += number(state["net"])
+                    if number(state["quantity"]):
+                        view = next(
+                            r["quote"]["view"]
+                            for r in frame["rows"]
+                            if r["symbol"] == account["symbol"]
+                            and r["product"] == "linear_usdt_perpetual"
+                        )
+                        cash += number(state["quantity"]) * (
+                            positive(view["markPrice"]) - number(state["entry"])
+                        )
+                if state and terms["experiment"]["cohort"] != "self_managed":
+                    # Bound both reported loss figures from below by ledger drawdown.
+                    pnl = (
+                        cash
+                        - positive(contract["registration"]["virtual_usdt_cents"]) / 100
+                    )
+                    loss = max(D(0), number(state["peak"]) - pnl)
+                    account = dict(
+                        account,
+                        daily_loss=str(max(loss, number(account["daily_loss"]))),
+                        rolling_drawdown=str(
+                            max(loss, number(account["rolling_drawdown"]))
+                        ),
+                    )
+                    ctx = dict(ctx, account=account)
+                if number(account["equity"]) > cash:
+                    raise ValueError("virtual_top_up")
             if state and (
                 state["halt"]
                 or not db.execute(
@@ -524,7 +634,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         deadline = now
         try:
             if (
-                number(account["equity"])
+                not experimental
+                and number(account["equity"])
                 > positive(contract["registration"]["virtual_usdt_cents"]) / 100
             ):
                 raise ValueError("invalid_account")
@@ -581,7 +692,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 account["as_of"] + terms["max_quote_age_ms"] + 1,
             )
             checked = clock()
-            if "RISK-004" in ctx["dependencies"]:
+            if "RISK-004" in ctx.get("dependencies", {}):
                 expiry = ctx["dependencies"]["RISK-004"]["result"]["expires_at"]
                 deadline = min(
                     deadline, int(datetime.fromisoformat(expiry).timestamp() * 1000)
@@ -602,6 +713,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         if failures:
             reservation = None
         result = {
+            **({"experiment": mandate} if experimental else {}),
             "schema": "arm-a-003/v1",
             "order_digest": digest(vars(intent)),
             "mode": "paper",

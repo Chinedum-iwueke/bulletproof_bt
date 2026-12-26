@@ -35,7 +35,11 @@ def main():
             ("feed", "SIGNING"),
         )
     }
-    if len(set(keys.values())) != 3:
+    if bundle["approval"]["proposal"]["terms"].get("experiment"):
+        keys["experiment"] = (
+            Path(os.environ["ARM_A_EXPERIMENT_KEY_FILE"]).read_bytes().strip()
+        )
+    if len(set(keys.values())) != len(keys):
         raise ValueError("Distinct signing keys required")
     book = Path(os.environ["ARM_A_RESERVATION_DB"])
     if (

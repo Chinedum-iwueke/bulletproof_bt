@@ -1,5 +1,6 @@
 """One-agent prospective paper book. No network, broker, or order submission API."""
 
+from copy import deepcopy
 import hmac
 import json
 import sqlite3
@@ -9,8 +10,8 @@ from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR, localcontext
 
 from bt.exec.shadow import ProspectiveJournal
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
-from .arm_a_qualification import instant, positive
-from .arm_a_risk import mac, verify_frame, PRODUCER
+from .arm_a_qualification import instant, positive, qualify
+from .arm_a_risk import experimental_admission, mac, verify_frame, PRODUCER
 from .receipt import digest, verify_receipt
 
 VERSION = "arm-a-005/v1"
@@ -34,11 +35,27 @@ def candidate(terms, commit, *, latency_ms, impact_bps, protection):
         "impact",
     )
     require(protection in ("freeze_monitor", "reduce_at_touch"), "protection")
+    extra = {}
+    if terms.get("experiment"):
+        exp = deepcopy(terms["experiment"])
+        require(
+            (commit, latency_ms, impact_bps, protection)
+            == tuple(
+                exp[k]
+                for k in ("source_commit", "latency_ms", "impact_bps", "protection")
+            ),
+            "simulation mismatch",
+        )
+        if exp.get("policy"):
+            for role in ("architect", "reviewer"):
+                exp["policy"].pop(role + "_signature")
+        extra["experiment"] = digest(exp)
     return {
+        **extra,
         "schema": VERSION,
         "model": terms["model"],
         "version": terms["model_version"],
-        "prompt": "arm-a-004/v1",
+        "prompt": "arm-a-experiment/v1" if extra else "arm-a-004/v1",
         "objective": terms["objective"],
         "source_commit": commit,
         "latency_ms": latency_ms,
@@ -83,10 +100,27 @@ def fill(state, signed, price, fee):
 class PaperBook:
     """Use the same private SQLite database as the ARM-A-003 reservation pool."""
 
-    def __init__(self, path, contract, policy, dossier, environment, keys):
+    def __init__(
+        self, path, contract, policy, dossier, environment, keys, admission=None
+    ):
         terms = contract["terms"]
         risk = terms["paper_risk"]
-        validate_portfolio_candidate_dossier(dossier)
+        self.exp = terms.get("experiment")
+        self.endowment = positive(contract["registration"]["virtual_usdt_cents"]) / 100
+        if self.exp:
+            require(dossier is None, "mixed admission")
+            proof = experimental_admission(
+                contract, admission, keys, policy["source_commit"]
+            )
+        else:
+            require(admission is None, "mixed admission")
+            validate_portfolio_candidate_dossier(dossier)
+            require(
+                dossier["decision"] == "candidate"
+                and risk["candidate"] in dossier["candidate_digests"],
+                "experimental admission",
+            )
+            proof = dossier["dossier_digest"]
         require(
             contract["mode"] == "paper_only"
             and terms["model"] == "codex"
@@ -99,8 +133,6 @@ class PaperBook:
                 protection=policy["protection"],
             )
             and digest(policy) == risk["candidate"]
-            and dossier["decision"] == "candidate"
-            and risk["candidate"] in dossier["candidate_digests"]
             and digest(environment) == risk["environment"],
             "experimental admission",
         )
@@ -139,7 +171,7 @@ class PaperBook:
             registration = json.dumps(
                 {
                     "policy": policy,
-                    "dossier": dossier["dossier_digest"],
+                    "dossier": proof,
                     "mandate": self.mandate,
                 },
                 sort_keys=True,
@@ -263,6 +295,7 @@ class PaperBook:
         )
         require(
             risk["agent_id"] == self.agent
+            and risk.get("experiment") == (self.mandate if self.exp else None)
             and risk["mandate"] == self.mandate
             and risk["portfolio"] == self.portfolio
             and risk["intent_id"] == intent.intent_id
@@ -338,12 +371,98 @@ class PaperBook:
             "stale",
         )
         view = q["view"]
+        if self.exp:
+            positive(view["markPrice"])
+            positive(view["indexPrice"])
+            positive(view["lastPrice"])
         bid, ask = positive(view["bid"]), positive(view["ask"])
         require(
             bid < ask and positive(view["bid_size"]) and positive(view["ask_size"]),
             "invalid depth",
         )
         return stamp, view
+
+    def preflight(self, frame, exam, now):
+        """Produce VM1 evidence before any experimental decision call."""
+        require(
+            self.exp
+            and datetime.fromisoformat(self.terms["start"])
+            <= instant(now)
+            < datetime.fromisoformat(self.terms["end"]),
+            "outside experiment",
+        )
+        stamp, view = self._quote(frame, now)
+        row = next(
+            r
+            for r in frame["receipt"]["result"]["rows"]
+            if r["listing_id"] == self.listing
+        )
+        risk = self.terms["paper_risk"]
+        require(self.env["version"] == risk["rule_version"], "rule mismatch")
+        qualify(self.env, exam, risk | {"agent_id": self.agent}, row, now)
+
+        def exact(value, scale):
+            units = positive(value) * scale
+            require(units == int(units), "unsupported precision")
+            return int(units)
+
+        listing = self.env["listing"]
+        lot = listing["lotSizeFilter"]
+        rules = {
+            self.listing: {
+                "tick_nanos": exact(listing["priceFilter"]["tickSize"], 10**9),
+                "lot_nanos": exact(lot["qtyStep"], 10**9),
+                "minimum_cents": exact(lot["minNotionalValue"], 100),
+                "taker_fee_ppm": exact(self.env["fee_rate"], 10**6),
+            }
+        }
+        with transaction(self.path) as db:
+            state = self._head(db)
+            require(
+                not state["halt"]
+                and not D(state["remaining"])
+                and stamp >= state["last_quote_ms"]
+                and (
+                    not state["sequence"]
+                    or db.execute(
+                        "SELECT 1 FROM paper_baselines WHERE event=?",
+                        (state["event_id"],),
+                    ).fetchone()
+                ),
+                "unreconciled book",
+            )
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='paper_risk'"
+            ).fetchone():
+                require(
+                    not db.execute(
+                        "SELECT 1 FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL AND intent NOT IN (SELECT intent FROM paper_reconciled)",
+                        (self.portfolio,),
+                    ).fetchone(),
+                    "pending risk",
+                )
+            qty = D(state["quantity"])
+            mark = positive(view["markPrice"])
+            equity = self.endowment + D(state["net"]) + qty * (mark - D(state["entry"]))
+            require(equity > 0, "insolvent")
+            position = int(qty * mark * 100)
+            require(not qty or position, "unrepresentable position")
+            account = {
+                "rules": rules,
+                "as_of_ms": now,
+                "equity_cents": int(equity * 100),
+                "positions": {self.listing: position} if qty else {},
+                "orders": [],
+                "qualified_until": min(
+                    self.end,
+                    self.env["expires_ms"],
+                    stamp + self.terms["max_quote_age_ms"] + 1,
+                ),
+            }
+            scope = digest([self.mandate, frame["receipt"]["receipt_digest"], account])
+            return account | {
+                "qualification": mac(self.keys["risk"], "paper-exam/v1:" + scope)
+            }
 
     def tick(
         self, now, frame=None, *, connected, quota_ok, journal_ok, manual_stop=False
@@ -425,11 +544,76 @@ class PaperBook:
                     + held * (touch - D(s["entry"]))
                 )
                 s["peak"] = str(max(D(s["peak"]), pnl))
-                if (D(s["peak"]) - pnl) * 100 >= min(
+                autonomous = self.exp and self.exp["cohort"] == "self_managed"
+                if self.exp and view:
+                    mark = positive(view["markPrice"])
+                    equity = self.endowment + pnl + held * (mark - touch)
+                    notional = abs(held) * mark
+                    maintenance = notional * max(
+                        positive(t["maintenance_margin_rate"])
+                        for t in self.env["tiers"]
+                    )
+                    if equity <= maintenance:
+                        reason = "liquidation"
+                    elif (
+                        not autonomous
+                        and equity - maintenance
+                        <= positive(self.terms["paper_risk"]["buffer_cents"]) / 100
+                    ):
+                        reason = reason or "margin"
+                if not autonomous and (D(s["peak"]) - pnl) * 100 >= min(
                     self.terms["daily_drawdown_usdt_cents"],
                     self.terms["total_drawdown_usdt_cents"],
                 ):
                     reason = reason or "loss"
+            if self.exp and view and not s["halt"] and D(s["remaining"]):
+                # Re-price pending increases before each partial fill. Never
+                # enlarge a reservation or veto an emergency reduction here.
+                remaining = D(s["remaining"])
+                if remaining * held >= 0:
+                    mark = positive(view["markPrice"])
+                    risk = self.terms["paper_risk"]
+                    equity = (
+                        self.endowment
+                        + D(s["realized"])
+                        - D(s["fees"])
+                        - D(s["funding"])
+                        + held * (mark - D(s["entry"]))
+                    )
+                    gross = abs(held) * mark + abs(remaining) * max(
+                        mark, D(s["limit"]), positive(view["ask"])
+                    )
+                    cap = (
+                        min(
+                            positive(risk[k])
+                            for k in ("gross_cents", "net_cents", "cluster_cents")
+                        )
+                        / 100
+                    )
+                    if self.exp.get("policy"):
+                        cap = min(
+                            cap,
+                            equity
+                            * positive(self.exp["policy"]["allocation_bps"])
+                            / 10000,
+                        )
+                    deviation = max(
+                        abs(mark - positive(view[k]))
+                        for k in ("indexPrice", "lastPrice", "ask", "bid")
+                    )
+                    if (
+                        gross > cap
+                        or gross
+                        * (
+                            1
+                            + 2 * positive(self.env["fee_rate"])
+                            + positive(self.env["funding_cap"])
+                        )
+                        > equity
+                        or deviation * 10000 > mark * positive(risk["divergence_bps"])
+                        or gross >= positive(self.env["tiers"][-1]["notional_cap"])
+                    ):
+                        reason = reason or "margin"
             if reason and not s["halt"]:
                 s["halt"] = reason
                 s["remaining"] = "0"

@@ -42,10 +42,56 @@ def quote(ctx, ms, *, ask="100.8", bid="100.4", size="0.4"):
     return resign(frame, KEYS["feed"])
 
 
-def fixture(path, *, protection="reduce_at_touch", veto=False):
+def fixture(
+    path,
+    *,
+    protection="reduce_at_touch",
+    veto=False,
+    cohort=None,
+    preflight=None,
+    target=10100,
+):
     ctx, contract = sample()
     terms = contract["terms"]
     terms.update(model="codex", tools=["snapshot", "own_journal", "own_account"])
+    keys = KEYSET.copy()
+    if cohort:
+        keys["experiment"] = b"experiment" * 5
+        terms["paper_risk"]["max_orders"] = 1
+        terms["experiment"] = dict(
+            version="arm-a-experiment/v1",
+            cohort=cohort,
+            source_commit=ctx["commit"],
+            latency_ms=50,
+            impact_bps=1,
+            protection=protection,
+            policy=None,
+            challenge=None,
+        )
+        if cohort == "architect":
+            terms["experiment"]["policy"] = dict(
+                architect_signature="a" * 128,
+                reviewer_signature="b" * 128,
+                allocation_bps=100,
+                stressed_loss_bps=100,
+            )
+        if cohort == "self_managed":
+            contract["registration"]["slot"] = 5
+            contract["interpretation"] = contract["interpretation"].replace(
+                "3600 seconds", "86400 seconds"
+            )
+            terms.update(
+                max_hold_seconds=86400,
+                max_exposure_usdt_cents=30000,
+                daily_drawdown_usdt_cents=30000,
+                total_drawdown_usdt_cents=30000,
+            )
+            terms["paper_risk"].update(
+                gross_cents=30000,
+                net_cents=30000,
+                cluster_cents=30000,
+                loss_cents=30000,
+            )
     policy = candidate(
         terms, ctx["commit"], latency_ms=50, impact_bps=1, protection=protection
     )
@@ -60,24 +106,40 @@ def fixture(path, *, protection="reduce_at_touch", veto=False):
         candidate_digest=nominated, port001_dossier_digest=dossier["dossier_digest"]
     )
     resign({"receipt": doc}, KEYS["risk"])
-    if veto:
+    if veto and cohort != "architect":
         ctx["account"]["kill"] = True
     binding = {k: ctx[k] for k in ("episode", "parent", "deadline_ms")}
-    binding.update(intent_id=str(uuid4()), target_signed_cents=10100, action="enter")
+    binding.update(intent_id=str(uuid4()), target_signed_cents=target, action="enter")
     frame = ctx["frame"]["receipt"]["receipt_digest"]
     grant = binding | {
         "proposal": contract,
         "frame": frame,
         "signature": mac(KEYS["authority"], digest(contract) + frame + digest(binding)),
     }
+    if cohort:
+        grant["admission"] = mac(
+            keys["experiment"], "arm-a-experiment/v1:" + digest(contract)
+        )
+        del ctx["portfolio"], ctx["dependencies"]
+        dossier = None
     intent = decision_intent(binding, ctx)
 
     def reopen():
-        return PaperBook(path, contract, policy, dossier, ctx["environment"], KEYSET)
+        return PaperBook(
+            path,
+            contract,
+            policy,
+            dossier,
+            ctx["environment"],
+            keys,
+            admission=grant.get("admission"),
+        )
 
     book = reopen()
+    if preflight is not None and cohort:
+        preflight.update(book.preflight(ctx["frame"], ctx["exam"], NOW))
     envelope = paper_risk_receipt(
-        path, intent=intent, context=ctx, approval=grant, keys=KEYS, clock=lambda: MS
+        path, intent=intent, context=ctx, approval=grant, keys=keys, clock=lambda: MS
     )
     assert envelope["receipt"]["result"]["status"] == (
         "veto" if veto else "reserved"
@@ -217,11 +279,17 @@ def test_loss_protection_and_missing_admission(tmp_path):
 
 if __name__ == "__main__":
     import json
+    import os
     import tempfile
     from pathlib import Path
 
     with tempfile.TemporaryDirectory() as directory:
-        book, _, ctx, intent, risk, grant = fixture(Path(directory) / "book")
+        preflight = {}
+        book, _, ctx, intent, risk, grant = fixture(
+            Path(directory) / "book",
+            cohort=os.getenv("TEST_COHORT"),
+            preflight=preflight,
+        )
         packets = []
         frames = []
 
@@ -244,6 +312,7 @@ if __name__ == "__main__":
                     "contract": grant["proposal"],
                     "grant": grant,
                     "risk": risk,
+                    "preflight": preflight,
                     "packets": packets,
                     "frames": frames,
                 }
@@ -330,3 +399,100 @@ def test_qualification_transport_only_allows_public_risk_rules(tmp_path, monkeyp
         feed.get("/v5/market/risk-limit", {"category": "linear", "symbol": "BTCUSDT"})
     with pytest.raises(ValueError, match="Public market"):
         feed.get("/v5/order/create", {})
+
+
+@pytest.mark.parametrize("cohort", ["generalist", "self_managed", "architect"])
+def test_experimental_path(tmp_path, cohort):
+    path = tmp_path / "pool"
+    book, reopen, ctx, intent, envelope, grant = fixture(
+        path, cohort=cohort, veto=cohort == "architect"
+    )
+    result = envelope["receipt"]["result"]
+    assert result["experiment"] == book.mandate and result["order_rights"] is False
+    assert "dependencies" not in ctx and "portfolio" not in ctx
+    if cohort == "architect":
+        assert {"gross_limit", "architect_loss_limit"} <= set(result["reasons"])
+    else:
+        book.submit(intent, envelope, MS)
+        ack(book)
+        assert (
+            book.tick(MS + 100, quote(ctx, MS + 100, size="2"), **OK)["kind"]
+            == "filled"
+        )
+        crash = quote(ctx, MS + 200, bid="50", ask="51")
+        event = book.tick(MS + 200, crash, **OK)
+        assert event["halt"] == (None if cohort == "self_managed" else "loss")
+        if cohort == "self_managed":
+            assert book.tick(MS + 300, None, **OK)["halt"] == "stale"
+    grant["admission"] = "0" * 64
+    with pytest.raises(ValueError, match="invalid_experiment"):
+        reopen()
+    with pytest.raises(ValueError, match="invalid_experiment"):
+        paper_risk_receipt(
+            path,
+            intent=intent,
+            context=ctx,
+            approval=grant,
+            keys=book.keys,
+            clock=lambda: MS,
+        )
+
+
+def test_experimental_kill_and_isolation(tmp_path):
+    path = tmp_path / "pool"
+    book, _, ctx, intent, envelope, grant = fixture(
+        path, cohort="generalist", veto=True
+    )
+    assert "kill_active" in envelope["receipt"]["result"]["reasons"]
+    with pytest.raises(ValueError, match="mixed_admission"):
+        paper_risk_receipt(
+            path,
+            intent=intent,
+            context=ctx | {"dependencies": {}},
+            approval=grant,
+            keys=book.keys,
+            clock=lambda: MS,
+        )
+
+
+def test_control_liquidation_latches_with_deficit(tmp_path):
+    book, reopen, ctx, intent, risk, _ = fixture(
+        tmp_path / "book", cohort="self_managed", target=-10000
+    )
+    book.submit(intent, risk, MS)
+    ack(book)
+    entry = book.tick(MS + 100, quote(ctx, MS + 100, size="2"), **OK)
+    assert Decimal(entry["quantity"]) == -1
+    ack(book)
+
+    def gap(offset):
+        frame = quote(ctx, MS + offset, bid="499", ask="500", size="2")
+        row = next(
+            row
+            for row in frame["receipt"]["result"]["rows"]
+            if row["listing_id"] == KEY
+        )
+        row["quote"]["view"].update(markPrice="500", indexPrice="500", lastPrice="500")
+        frame["receipt"]["dataset_digest"] = digest(frame["receipt"]["result"]["rows"])
+        return resign(frame, KEYS["feed"])
+
+    halted = book.tick(MS + 200, gap(200), **OK)
+    assert halted["halt"] == "liquidation" and halted["protecting"]
+    closed = reopen().tick(MS + 300, gap(300), **OK)
+    assert closed["kind"] == "closed" and Decimal(closed["net"]) < -300
+    ack(book)
+    assert book.reconcile()["halt"] == "liquidation"
+    with pytest.raises(ValueError, match="unreconciled book"):
+        book.preflight(gap(400), ctx["exam"], MS + 400)
+
+
+def test_exam_must_match_before_decision(tmp_path):
+    proof = {}
+    book, _, ctx, _, _, _ = fixture(
+        tmp_path / "book", cohort="generalist", preflight=proof
+    )
+    assert proof["equity_cents"] == 30000
+    with pytest.raises(ValueError, match="qualification_mismatch"):
+        book.preflight(ctx["frame"], ctx["exam"] | {"agent_id": str(uuid4())}, MS)
+    with pytest.raises(ValueError, match="pending risk"):
+        book.preflight(ctx["frame"], ctx["exam"], MS)
