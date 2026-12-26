@@ -10,7 +10,7 @@ from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR, localcontext
 
 from bt.exec.shadow import ProspectiveJournal
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
-from .arm_a_qualification import instant, positive, qualify
+from .arm_a_qualification import instant, positive, member, qualified_member
 from .arm_a_risk import experimental_admission, mac, verify_frame, PRODUCER
 from .receipt import digest, verify_receipt
 
@@ -149,6 +149,17 @@ class PaperBook:
         self.policy = policy
         self.terms = terms
         self.env = environment
+        self.symbols = terms["bybit_linear_perpetual"]
+        if len(self.symbols) > 1:
+            require(
+                self.exp
+                and self.exp.get("timing")
+                and 1 < len(self.symbols) <= 8
+                and set(environment["members"]) == set(self.symbols),
+                "unsupported basket",
+            )
+        else:
+            require("members" not in environment, "unexpected basket")
         self.keys = keys
         self.end = int(datetime.fromisoformat(terms["end"]).timestamp() * 1000)
         with transaction(path) as db:
@@ -252,7 +263,7 @@ class PaperBook:
             portfolio=self.portfolio,
             candidate=digest(self.policy),
             source_commit=self.policy["source_commit"],
-            listing=self.listing,
+            listing=event.get("listing", self.listing),
             sequence=event["sequence"] + 1,
             previous=event.pop("event_id"),
             observed_ms=now,
@@ -300,7 +311,7 @@ class PaperBook:
             and risk["portfolio"] == self.portfolio
             and risk["intent_id"] == intent.intent_id
             and risk["order_digest"] == digest(vars(intent))
-            and risk["listing_id"] == self.listing
+            and risk["listing_id"] in self.terms_listings
             and risk["order_rights"] is False
             and risk["observed_ms"] <= now,
             "wrong risk binding",
@@ -320,7 +331,11 @@ class PaperBook:
                 "reconciliation required",
             )
             if D(s["quantity"]):
-                require(s["episode"] == risk["episode"], "open episode")
+                require(
+                    s["episode"] == risk["episode"]
+                    and s["listing"] == risk["listing_id"],
+                    "open episode",
+                )
             accepted = risk["status"] == "reserved"
             signed = positive(intent.quantity) * (1 if intent.side == "buy" else -1)
             if accepted:
@@ -333,6 +348,7 @@ class PaperBook:
                     "invalid direction",
                 )
             s.update(
+                listing=risk["listing_id"],
                 episode=risk["episode"],
                 decision_id=risk["parent"],
                 intent_id=intent.intent_id,
@@ -351,13 +367,23 @@ class PaperBook:
                 kind = "working" if accepted else "veto"
             return self._append(db, s, intent.intent_id, receipt, now, kind)
 
-    def _quote(self, frame, now):
+    @property
+    def terms_listings(self):
+        return tuple("bybit:linear:" + s for s in self.symbols)
+
+    def _quote(self, frame, now, listing=None):
+        listing = listing or self.listing
         data = verify_frame(frame, self.keys["feed"], self.policy["source_commit"])
-        rows = [r for r in data["rows"] if r["listing_id"] == self.listing]
+        return self._validated_quote(data, now, listing)
+
+    def _validated_quote(self, data, now, listing):
+        require(listing in self.terms_listings, "unapproved listing")
+        env = member(self.env, listing.split(":")[-1])
+        rows = [r for r in data["rows"] if r["listing_id"] == listing]
         require(
             len(rows) == 1
             and rows[0]["state"] == "fresh"
-            and rows[0]["revision"] == digest(self.env["listing"])
+            and rows[0]["revision"] == digest(env["listing"])
             and rows[0]["status"] == "Trading"
             and rows[0]["stream"] == "subscribed"
             and set(data["inventory"].values()) == {"ok"},
@@ -391,31 +417,30 @@ class PaperBook:
             < datetime.fromisoformat(self.terms["end"]),
             "outside experiment",
         )
-        stamp, view = self._quote(frame, now)
-        row = next(
-            r
-            for r in frame["receipt"]["result"]["rows"]
-            if r["listing_id"] == self.listing
-        )
-        risk = self.terms["paper_risk"]
-        require(self.env["version"] == risk["rule_version"], "rule mismatch")
-        qualify(self.env, exam, risk | {"agent_id": self.agent}, row, now)
+        data = verify_frame(frame, self.keys["feed"], self.policy["source_commit"])
+        risk = self.terms["paper_risk"] | {"agent_id": self.agent}
 
         def exact(value, scale):
             units = positive(value) * scale
             require(units == int(units), "unsupported precision")
             return int(units)
 
-        listing = self.env["listing"]
-        lot = listing["lotSizeFilter"]
-        rules = {
-            self.listing: {
+        rules, views = {}, {}
+        expiry = stamp = self.end
+        for key in self.terms_listings:
+            observed, views[key] = self._validated_quote(data, now, key)
+            stamp = min(stamp, observed)
+            row = next(r for r in data["rows"] if r["listing_id"] == key)
+            env = qualified_member(self.env, exam, risk, row, now)
+            expiry = min(expiry, env["expires_ms"])
+            listing = env["listing"]
+            lot = listing["lotSizeFilter"]
+            rules[key] = {
                 "tick_nanos": exact(listing["priceFilter"]["tickSize"], 10**9),
                 "lot_nanos": exact(lot["qtyStep"], 10**9),
                 "minimum_cents": exact(lot["minNotionalValue"], 100),
-                "taker_fee_ppm": exact(self.env["fee_rate"], 10**6),
+                "taker_fee_ppm": exact(env["fee_rate"], 10**6),
             }
-        }
         with transaction(self.path) as db:
             state = self._head(db)
             require(
@@ -442,7 +467,8 @@ class PaperBook:
                     "pending risk",
                 )
             qty = D(state["quantity"])
-            mark = positive(view["markPrice"])
+            active = state["listing"] if qty else self.listing
+            mark = positive(views[active]["markPrice"])
             equity = self.endowment + D(state["net"]) + qty * (mark - D(state["entry"]))
             require(equity > 0, "insolvent")
             position = int(qty * mark * 100)
@@ -451,11 +477,11 @@ class PaperBook:
                 "rules": rules,
                 "as_of_ms": now,
                 "equity_cents": int(equity * 100),
-                "positions": {self.listing: position} if qty else {},
+                "positions": {active: position} if qty else {},
                 "orders": [],
                 "qualified_until": min(
                     self.end,
-                    self.env["expires_ms"],
+                    expiry,
                     stamp + self.terms["max_quote_age_ms"] + 1,
                 ),
             }
@@ -472,6 +498,8 @@ class PaperBook:
             s = self._head(db)
             if not s["sequence"]:
                 return None
+            listing = s["listing"]
+            env = member(self.env, listing.split(":")[-1])
             request = digest([now, frame, connected, quota_ok, journal_ok, manual_stop])
             old = self._duplicate(db, request, request)
             if old:
@@ -480,7 +508,7 @@ class PaperBook:
             stamp, view, ref = 0, None, None
             if frame:
                 try:
-                    stamp, view = self._quote(frame, now)
+                    stamp, view = self._quote(frame, now, listing)
                     ref = frame["receipt"]["receipt_digest"]
                 except (
                     ValueError,
@@ -506,7 +534,7 @@ class PaperBook:
                         ("quota", quota_ok is not True),
                         ("journal", journal_ok is not True),
                         ("stale", not view),
-                        ("rules_expired", now >= self.env["expires_ms"]),
+                        ("rules_expired", now >= env["expires_ms"]),
                     )
                     if failed
                 ),
@@ -523,7 +551,7 @@ class PaperBook:
             periods = 0
             if held:
                 # Conservative reserve at every UTC funding boundary. Never credit predicted funding.
-                period = int(positive(self.env["funding_interval_hours"]) * 3600000)
+                period = int(positive(env["funding_interval_hours"]) * 3600000)
                 periods = now // period - s["observed_ms"] // period
                 touch = (
                     positive(view["bid" if held > 0 else "ask"])
@@ -535,7 +563,7 @@ class PaperBook:
                     + periods
                     * abs(held)
                     * max(touch, D(s["entry"]))
-                    * positive(self.env["funding_cap"])
+                    * positive(env["funding_cap"])
                 )
                 pnl = (
                     D(s["realized"])
@@ -550,8 +578,7 @@ class PaperBook:
                     equity = self.endowment + pnl + held * (mark - touch)
                     notional = abs(held) * mark
                     maintenance = notional * max(
-                        positive(t["maintenance_margin_rate"])
-                        for t in self.env["tiers"]
+                        positive(t["maintenance_margin_rate"]) for t in env["tiers"]
                     )
                     if equity <= maintenance:
                         reason = "liquidation"
@@ -606,12 +633,12 @@ class PaperBook:
                         or gross
                         * (
                             1
-                            + 2 * positive(self.env["fee_rate"])
-                            + positive(self.env["funding_cap"])
+                            + 2 * positive(env["fee_rate"])
+                            + positive(env["funding_cap"])
                         )
                         > equity
                         or deviation * 10000 > mark * positive(risk["divergence_bps"])
-                        or gross >= positive(self.env["tiers"][-1]["notional_cap"])
+                        or gross >= positive(env["tiers"][-1]["notional_cap"])
                     ):
                         reason = reason or "margin"
             if reason and not s["halt"]:
@@ -645,8 +672,8 @@ class PaperBook:
                 return None
             buy = remaining > 0
             side = "ask" if buy else "bid"
-            tick = positive(self.env["listing"]["priceFilter"]["tickSize"])
-            step = positive(self.env["listing"]["lotSizeFilter"]["qtyStep"])
+            tick = positive(env["listing"]["priceFilter"]["tickSize"])
+            step = positive(env["listing"]["lotSizeFilter"]["qtyStep"])
             touch = positive(view[side])
             raw = touch * (
                 1 + D(self.policy["impact_bps"]) * (1 if buy else -1) / 10000
@@ -665,7 +692,7 @@ class PaperBook:
             ):
                 return self._append(db, s, request, request, now, "no_fill", ref)
             signed = min(abs(remaining), available) * (1 if buy else -1)
-            fee = abs(signed) * price * positive(self.env["fee_rate"])
+            fee = abs(signed) * price * positive(env["fee_rate"])
             fill(s, signed, price, fee)
             s["remaining"] = str(remaining - signed)
             if not held:

@@ -13,7 +13,7 @@ from uuid import UUID
 
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
 
-from .arm_a_qualification import number, positive, instant, qualify
+from .arm_a_qualification import number, positive, instant, member, qualified_member
 from .receipt import build_receipt, digest, verify_receipt, ProducerReceipt
 from .realtime_risk import (
     realtime_risk_decision_receipt,
@@ -120,10 +120,7 @@ def check_dependencies(deps, dossier, candidate, now):
 
 
 def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
-    env = ctx["environment"]
-    if env["version"] != policy["rule_version"]:
-        raise ValueError("qualification_mismatch")
-    qualify(env, ctx["exam"], policy, row, now)
+    env = qualified_member(ctx["environment"], ctx["exam"], policy, row, now)
     account = ctx["account"]
     exp = terms.get("experiment")
     autonomous = exp and exp["cohort"] == "self_managed"
@@ -424,7 +421,11 @@ def decision_intent(binding, context):
     view = row["quote"]["view"]
     held = number(account["quantity"])
     target = number(binding["target_signed_cents"]) / 100
-    step = positive(context["environment"]["listing"]["lotSizeFilter"]["qtyStep"])
+    step = positive(
+        member(context["environment"], account["symbol"])["listing"]["lotSizeFilter"][
+            "qtyStep"
+        ]
+    )
     action = binding["action"]
     if not {
         "enter": target and not held,
@@ -478,6 +479,15 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 "action",
             )
         }
+        if len(contract["terms"]["bybit_linear_perpetual"]) > 1:
+            symbol = ctx["account"]["symbol"]
+            if (
+                not experimental
+                or symbol not in contract["terms"]["bybit_linear_perpetual"]
+                or approval.get("listing") != "bybit:linear:" + symbol
+            ):
+                raise ValueError("decision_mismatch")
+            binding["listing"] = approval["listing"]
         authority += digest(binding)
         if intent.intent_id != binding["intent_id"] or any(
             ctx[k] != binding[k] for k in ("parent", "episode", "deadline_ms")
@@ -552,6 +562,12 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ).fetchone()
             state = json.loads(previous[0]) if previous else None
             if experimental:
+                if (
+                    state
+                    and (number(state["quantity"]) or number(state["remaining"]))
+                    and state["listing"] != "bybit:linear:" + account["symbol"]
+                ):
+                    raise ValueError("account_mismatch")
                 # No external deposit or optimistic valuation can replenish losses.
                 cash = positive(contract["registration"]["virtual_usdt_cents"]) / 100
                 if state:
@@ -647,11 +663,14 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ):
                 raise ValueError("expired_mandate")
             if (
-                len(terms["bybit_linear_perpetual"]) != 1
-                or "snapshot" not in terms["tools"]
-            ):
+                not experimental and len(terms["bybit_linear_perpetual"]) != 1
+            ) or "snapshot" not in terms["tools"]:
                 raise ValueError("unsupported_mandate")
-            symbol = terms["bybit_linear_perpetual"][0]
+            symbol = (
+                account["symbol"]
+                if experimental and len(terms["bybit_linear_perpetual"]) > 1
+                else terms["bybit_linear_perpetual"][0]
+            )
             rows = [
                 r for r in frame["rows"] if r["listing_id"] == "bybit:linear:" + symbol
             ]
@@ -688,7 +707,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 int(datetime.fromisoformat(terms["end"]).timestamp() * 1000),
                 quote["exchange_time"] + 15001,
                 quote["exchange_time"] + terms["max_quote_age_ms"] + 1,
-                ctx["environment"]["expires_ms"],
+                member(ctx["environment"], symbol)["expires_ms"],
                 account["as_of"] + terms["max_quote_age_ms"] + 1,
             )
             checked = clock()
@@ -727,7 +746,12 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             "frame": frame_id,
             "observed_ms": now,
             "expires_ms": deadline,
-            "listing_id": "bybit:linear:" + terms["bybit_linear_perpetual"][0],
+            "listing_id": "bybit:linear:"
+            + (
+                account["symbol"]
+                if experimental and len(terms["bybit_linear_perpetual"]) > 1
+                else terms["bybit_linear_perpetual"][0]
+            ),
             "environment": policy["environment"],
             "exam": policy["exam"],
             "rule_version": policy["rule_version"],

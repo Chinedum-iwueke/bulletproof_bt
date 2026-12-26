@@ -131,3 +131,26 @@ def qualify(environment, exam, policy, row, now):
         or end - start > 86400000
     ):
         raise ValueError("qualification_expired")
+
+
+def member(environment, symbol):
+    return environment["members"][symbol] if "members" in environment else environment
+
+
+def qualified_member(environment, exams, policy, row, now):
+    """Verify the approved bundle before selecting the listing's own exam."""
+    symbol = row["symbol"]
+    env = member(environment, symbol)
+    if "members" in environment:
+        if (
+            digest(environment) != policy["environment"]
+            or digest(exams) != policy["exam"]
+            or set(exams) != set(environment["members"])
+        ):
+            raise ValueError("qualification_mismatch")
+        exams = exams[symbol]
+        policy = policy | {"environment": digest(env), "exam": digest(exams)}
+    if env["version"] != policy["rule_version"]:
+        raise ValueError("qualification_mismatch")
+    qualify(env, exams, policy, row, now)
+    return env

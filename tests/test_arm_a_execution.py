@@ -50,6 +50,7 @@ def fixture(
     cohort=None,
     preflight=None,
     target=10100,
+    basket=False,
 ):
     ctx, contract = sample()
     terms = contract["terms"]
@@ -92,6 +93,32 @@ def fixture(
                 cluster_cents=30000,
                 loss_cents=30000,
             )
+    if basket:
+        terms["bybit_linear_perpetual"].append("ETHUSDT")
+        terms["experiment"].update(timing={"execution_ms": 900}, flat_scan_seconds=180)
+        env = ctx["environment"]
+        eth = env | {
+            "listing": env["listing"] | {"symbol": "ETHUSDT", "baseCoin": "ETH"}
+        }
+        ctx["environment"] = {"members": {"BTCUSDT": env, "ETHUSDT": eth}}
+        ctx["exam"] = {
+            "BTCUSDT": ctx["exam"],
+            "ETHUSDT": ctx["exam"] | {"environment": digest(eth)},
+        }
+        terms["paper_risk"].update(
+            environment=digest(ctx["environment"]), exam=digest(ctx["exam"])
+        )
+        rows = ctx["frame"]["receipt"]["result"]["rows"]
+        other = deepcopy(next(r for r in rows if r["listing_id"] == KEY))
+        other.update(
+            symbol="ETHUSDT",
+            listing_id=ETH,
+            instrument_id=ETH,
+            revision=digest(eth["listing"]),
+        )
+        rows.append(other)
+        resign(ctx["frame"], KEYS["feed"])
+        ctx["account"]["symbol"] = "ETHUSDT"
     policy = candidate(
         terms, ctx["commit"], latency_ms=50, impact_bps=1, protection=protection
     )
@@ -110,6 +137,8 @@ def fixture(
         ctx["account"]["kill"] = True
     binding = {k: ctx[k] for k in ("episode", "parent", "deadline_ms")}
     binding.update(intent_id=str(uuid4()), target_signed_cents=target, action="enter")
+    if basket:
+        binding["listing"] = ETH
     frame = ctx["frame"]["receipt"]["receipt_digest"]
     grant = binding | {
         "proposal": contract,
@@ -496,3 +525,48 @@ def test_exam_must_match_before_decision(tmp_path):
         book.preflight(ctx["frame"], ctx["exam"] | {"agent_id": str(uuid4())}, MS)
     with pytest.raises(ValueError, match="pending risk"):
         book.preflight(ctx["frame"], ctx["exam"], MS)
+
+
+ETH = "bybit:linear:ETHUSDT"
+
+
+def test_basket_shared_book_and_binding(tmp_path):
+    path = tmp_path / "basket"
+    proof = {}
+    book, reopen, ctx, intent, risk, grant = fixture(
+        path, cohort="generalist", basket=True, preflight=proof
+    )
+    assert set(proof["rules"]) == {KEY, ETH}
+    assert risk["receipt"]["result"]["listing_id"] == ETH
+    with pytest.raises(ValueError, match="qualification_mismatch"):
+        book.preflight(ctx["frame"], {"BTCUSDT": ctx["exam"]["BTCUSDT"]}, NOW)
+    with pytest.raises(ValueError, match="decision_mismatch"):
+        paper_risk_receipt(
+            path,
+            intent=intent,
+            context=ctx,
+            approval=grant | {"listing": KEY},
+            keys=book.keys,
+            clock=lambda: MS,
+        )
+    assert book.submit(intent, risk, MS)["listing"] == ETH
+    ack(book)
+    book = reopen()
+    frame = quote(ctx, MS + 100, ask="115")
+    other = next(
+        row for row in frame["receipt"]["result"]["rows"] if row["listing_id"] == ETH
+    )
+    other["quote"].update(
+        exchange_time=MS + 100, receive_time=MS + 100, source_time=MS + 100
+    )
+    other["quote"]["view"].update(ask="100.8", ask_size="3")
+    resign(frame, KEYS["feed"])
+    result = book.tick(MS + 100, frame, **OK)
+    assert result["kind"] == "filled" and result["listing"] == ETH
+    ack(book)
+    book.reconcile()
+    assert set(book.preflight(frame, ctx["exam"], MS + 110)["positions"]) == {ETH}
+    other["quote"].update(exchange_time=MS + 200, receive_time=MS + 200)
+    frame["receipt"]["result"]["as_of"] = MS + 200
+    resign(frame, KEYS["feed"])
+    assert book.tick(MS + 200, frame, manual_stop=True, **OK)["listing"] == ETH
