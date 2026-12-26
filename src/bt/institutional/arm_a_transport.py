@@ -18,6 +18,8 @@ class PublicFeed:
         self.directory = Path(directory)
 
     def _socket(self, host):
+        if host not in {"api.bybit.com", "stream.bybit.com"}:
+            raise ValueError("Unapproved public destination")
         with socket.socket(socket.AF_UNIX) as raw:
             raw.settimeout(8)
             raw.connect(str(self.directory / host))
