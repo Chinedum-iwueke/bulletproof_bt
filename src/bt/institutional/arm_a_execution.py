@@ -324,6 +324,8 @@ class PaperBook:
         require(
             len(rows) == 1
             and rows[0]["state"] == "fresh"
+            and rows[0]["revision"] == digest(self.env["listing"])
+            and rows[0]["status"] == "Trading"
             and rows[0]["stream"] == "subscribed"
             and set(data["inventory"].values()) == {"ok"},
             "stale",

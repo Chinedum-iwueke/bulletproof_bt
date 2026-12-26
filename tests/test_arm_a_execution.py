@@ -302,3 +302,31 @@ def test_reconcile_required_for_next_check(tmp_path):
     ctx["account"].update(version=state["sequence"] + 1, as_of=MS + 101)
     with pytest.raises(ValueError, match="account_mismatch"):
         check()
+
+
+def test_changed_instrument_rules_freeze_pending_entry(tmp_path):
+    book, _, ctx, intent, risk, _ = fixture(tmp_path / "pool")
+    book.submit(intent, risk, MS)
+    ack(book)
+    frame = quote(ctx, MS + 100)
+    rows = frame["receipt"]["result"]["rows"]
+    next(row for row in rows if row["listing_id"] == KEY)["revision"] = "9" * 64
+    frame["receipt"]["dataset_digest"] = digest(rows)
+    event = book.tick(MS + 100, resign(frame, KEYS["feed"]), **OK)
+    assert event["kind"] == "halt" and not Decimal(event["quantity"])
+
+
+def test_qualification_transport_only_allows_public_risk_rules(tmp_path, monkeypatch):
+    from bt.institutional.arm_a_transport import PublicFeed
+
+    feed = PublicFeed(tmp_path)
+
+    def no_socket(host):
+        assert host == "api.bybit.com"
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(feed, "_socket", no_socket)
+    with pytest.raises(ConnectionError, match="offline"):
+        feed.get("/v5/market/risk-limit", {"category": "linear", "symbol": "BTCUSDT"})
+    with pytest.raises(ValueError, match="Public market"):
+        feed.get("/v5/order/create", {})
