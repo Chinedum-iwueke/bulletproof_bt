@@ -345,6 +345,40 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
     }
 
 
+def decision_intent(binding, context):
+    """Use the executable side of the decision frame and round toward zero."""
+    account = context["account"]
+    row = next(
+        r
+        for r in context["frame"]["receipt"]["result"]["rows"]
+        if r["listing_id"] == "bybit:linear:" + account["symbol"]
+    )
+    view = row["quote"]["view"]
+    held = number(account["quantity"])
+    target = number(binding["target_signed_cents"]) / 100
+    step = positive(context["environment"]["listing"]["lotSizeFilter"]["qtyStep"])
+    action = binding["action"]
+    if not {
+        "enter": target and not held,
+        "exit": held and not target,
+        "resize": target * held > 0,
+    }.get(action):
+        raise ValueError("position_mismatch")
+    side = "buy" if target > held * positive(view["ask"]) else "sell"
+    price = positive(view["ask" if side == "buy" else "bid"])
+    desired = (target / price // step) * step
+    delta = desired - held
+    if not delta or (delta > 0) != (side == "buy") or (target and not desired):
+        raise ValueError("unrepresentable_target")
+    return Intent(
+        binding["intent_id"],
+        side,
+        str(abs(delta)),
+        str(price),
+        abs(desired) < abs(held),
+    )
+
+
 def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, clock):
     """Trusted VM1 caller supplies all context except the five proposed order fields.
 
@@ -354,9 +388,29 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
     ctx = context
     contract = approval["proposal"]
     mandate = digest(contract)
+    authority = mandate + ctx["frame"]["receipt"]["receipt_digest"]
+    if contract["terms"]["model"] == "codex":
+        binding = {
+            k: approval[k]
+            for k in (
+                "parent",
+                "intent_id",
+                "episode",
+                "deadline_ms",
+                "target_signed_cents",
+                "action",
+            )
+        }
+        authority += digest(binding)
+        if intent.intent_id != binding["intent_id"] or any(
+            ctx[k] != binding[k] for k in ("parent", "episode", "deadline_ms")
+        ):
+            raise ValueError("decision_mismatch")
+        if intent != decision_intent(binding, ctx):
+            raise ValueError("target_mismatch")
     if (
         not hmac.compare_digest(
-            mac(keys["authority"], mandate + ctx["frame"]["receipt"]["receipt_digest"]),
+            mac(keys["authority"], authority),
             approval["signature"],
         )
         or contract["mode"] != "paper_only"
@@ -380,6 +434,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         db.execute("""CREATE TABLE IF NOT EXISTS paper_risk(
           intent TEXT PRIMARY KEY, scope TEXT NOT NULL, portfolio TEXT NOT NULL,
           version INTEGER, account TEXT, pool TEXT, reservation TEXT, envelope TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS paper_reconciled(
+            intent TEXT PRIMARY KEY, event TEXT UNIQUE NOT NULL)""")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute(
             "SELECT scope,envelope FROM paper_risk WHERE intent=?", (intent_id,)
@@ -394,6 +450,50 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         held = []
         reservation = None
         account = ctx["account"]
+        if terms["model"] == "codex":
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiment'"
+            ).fetchone():
+                raise ValueError("candidate_not_registered")
+            row = db.execute(
+                "SELECT registration FROM experiment WHERE portfolio=?", (portfolio,)
+            ).fetchone()
+            if not row:
+                raise ValueError("candidate_not_registered")
+            registration = json.loads(row[0])
+            if (
+                registration["mandate"] != mandate
+                or registration["dossier"] != ctx["portfolio"]["dossier_digest"]
+                or registration["policy"]["source_commit"] != ctx["commit"]
+                or digest(registration["policy"]) != policy["candidate"]
+            ):
+                raise ValueError("candidate_binding_mismatch")
+            previous = db.execute(
+                "SELECT payload FROM paper_events WHERE portfolio=? ORDER BY seq DESC LIMIT 1",
+                (portfolio,),
+            ).fetchone()
+            state = json.loads(previous[0]) if previous else None
+            if state and (
+                state["halt"]
+                or not db.execute(
+                    "SELECT 1 FROM paper_baselines WHERE event=?", (state["event_id"],)
+                ).fetchone()
+                or account["as_of"] < state["observed_ms"]
+                or account["version"] != state["sequence"] + 1
+                or (number(state["quantity"]) and state["episode"] != ctx["episode"])
+            ):
+                raise ValueError("unreconciled_book")
+            if (
+                number(account["quantity"])
+                != number(state["quantity"] if state else "0")
+                or (not state and account["version"] != 1)
+                or account["orders"] != 0
+                or db.execute(
+                    "SELECT 1 FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL AND intent NOT IN (SELECT intent FROM paper_reconciled)",
+                    (portfolio,),
+                ).fetchone()
+            ):
+                raise ValueError("account_mismatch")
         pool = digest(
             {
                 k: policy[k]
@@ -411,7 +511,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             }
         )
         for ver, identity, bound, raw in db.execute(
-            "SELECT version,account,pool,reservation FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL",
+            "SELECT version,account,pool,reservation FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL AND intent NOT IN (SELECT intent FROM paper_reconciled)",
             (portfolio,),
         ):
             if (

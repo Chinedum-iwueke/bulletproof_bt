@@ -1,0 +1,618 @@
+"""One-agent prospective paper book. No network, broker, or order submission API."""
+
+import hmac
+import json
+import sqlite3
+from contextlib import contextmanager, closing
+from datetime import datetime
+from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR, localcontext
+
+from bt.exec.shadow import ProspectiveJournal
+from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
+from .arm_a_qualification import instant, positive
+from .arm_a_risk import mac, verify_frame, PRODUCER
+from .receipt import digest, verify_receipt
+
+VERSION = "arm-a-005/v1"
+ZERO = "0" * 64
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def candidate(terms, commit, *, latency_ms, impact_bps, protection):
+    """Version the experiment independently of its eventual nomination."""
+    require(
+        type(latency_ms) is int and 0 < latency_ms < terms["max_quote_age_ms"],
+        "latency",
+    )
+    require(
+        type(impact_bps) is int
+        and 0 <= impact_bps <= terms["paper_risk"]["slippage_bps"],
+        "impact",
+    )
+    require(protection in ("freeze_monitor", "reduce_at_touch"), "protection")
+    return {
+        "schema": VERSION,
+        "model": terms["model"],
+        "version": terms["model_version"],
+        "prompt": "arm-a-004/v1",
+        "objective": terms["objective"],
+        "source_commit": commit,
+        "latency_ms": latency_ms,
+        "impact_bps": impact_bps,
+        "protection": protection,
+        "environment": terms["paper_risk"]["environment"],
+        "authority": "paper_only",
+    }
+
+
+@contextmanager
+def transaction(path):
+    with (
+        closing(sqlite3.connect(path, timeout=5)) as db,
+        db,
+        localcontext() as precision,
+    ):
+        precision.prec = 60
+        db.execute("BEGIN IMMEDIATE")
+        yield db
+
+
+def fill(state, signed, price, fee):
+    held = D(state["quantity"])
+    entry = D(state["entry"])
+    remaining = held + signed
+    if held * signed < 0:
+        require(held * remaining >= 0, "position reversal")
+        realized = (price - entry) * (-signed)
+        entry = entry if remaining else D(0)
+    else:
+        realized = D(0)
+        entry = (held * entry + signed * price) / remaining
+    state.update(
+        quantity=str(remaining),
+        entry=str(entry),
+        realized=str(D(state["realized"]) + realized),
+        fees=str(D(state["fees"]) + fee),
+    )
+
+
+class PaperBook:
+    """Use the same private SQLite database as the ARM-A-003 reservation pool."""
+
+    def __init__(self, path, contract, policy, dossier, environment, keys):
+        terms = contract["terms"]
+        risk = terms["paper_risk"]
+        validate_portfolio_candidate_dossier(dossier)
+        require(
+            contract["mode"] == "paper_only"
+            and terms["model"] == "codex"
+            and policy
+            == candidate(
+                terms,
+                policy["source_commit"],
+                latency_ms=policy["latency_ms"],
+                impact_bps=policy["impact_bps"],
+                protection=policy["protection"],
+            )
+            and digest(policy) == risk["candidate"]
+            and dossier["decision"] == "candidate"
+            and risk["candidate"] in dossier["candidate_digests"]
+            and digest(environment) == risk["environment"],
+            "experimental admission",
+        )
+        require(
+            len(set(keys[k] for k in ("risk", "feed", "execution"))) == 3
+            and all(len(keys[k]) >= 32 for k in ("risk", "feed", "execution")),
+            "independent keys",
+        )
+        self.path = path
+        self.agent = contract["agent_id"]
+        self.mandate = digest(contract)
+        self.portfolio = risk["portfolio"]
+        self.listing = "bybit:linear:" + terms["bybit_linear_perpetual"][0]
+        self.policy = policy
+        self.terms = terms
+        self.env = environment
+        self.keys = keys
+        self.end = int(datetime.fromisoformat(terms["end"]).timestamp() * 1000)
+        with transaction(path) as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS experiment(portfolio TEXT PRIMARY KEY, registration TEXT NOT NULL)"
+            )
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_events(
+              portfolio TEXT, seq INTEGER, request TEXT, source TEXT, event TEXT, payload TEXT,
+              PRIMARY KEY(portfolio,seq), UNIQUE(portfolio,source), UNIQUE(event))""")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS paper_ack(event TEXT PRIMARY KEY, proof TEXT NOT NULL)"
+            )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS paper_baselines(event TEXT PRIMARY KEY)"
+            )
+            for name in ("experiment", "paper_events", "paper_ack", "paper_baselines"):
+                for op in ("UPDATE", "DELETE"):
+                    db.execute(f"""CREATE TRIGGER IF NOT EXISTS deny_{name}_{op} BEFORE {op} ON {name}
+                        BEGIN SELECT RAISE(ABORT,'immutable'); END""")
+            registration = json.dumps(
+                {
+                    "policy": policy,
+                    "dossier": dossier["dossier_digest"],
+                    "mandate": self.mandate,
+                },
+                sort_keys=True,
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO experiment VALUES(?,?)",
+                (self.portfolio, registration),
+            )
+            require(
+                db.execute(
+                    "SELECT registration FROM experiment WHERE portfolio=?",
+                    (self.portfolio,),
+                ).fetchone()[0]
+                == registration,
+                "portfolio already bound",
+            )
+
+    def _head(self, db):
+        row = db.execute(
+            "SELECT payload FROM paper_events WHERE portfolio=? ORDER BY seq DESC LIMIT 1",
+            (self.portfolio,),
+        ).fetchone()
+        if row:
+            return json.loads(row[0])
+        return {
+            "sequence": 0,
+            "event_id": ZERO,
+            "observed_ms": 0,
+            "quantity": "0",
+            "entry": "0",
+            "fees": "0",
+            "funding": "0",
+            "realized": "0",
+            "net": "0",
+            "remaining": "0",
+            "opened_ms": 0,
+            "last_quote_ms": 0,
+            "halt": None,
+            "peak": "0",
+            "protecting": False,
+        }
+
+    def _confirmed(self, db, event):
+        return not event["sequence"] or bool(
+            db.execute(
+                "SELECT 1 FROM paper_ack WHERE event=?", (event["event_id"],)
+            ).fetchone()
+        )
+
+    def _duplicate(self, db, source, request):
+        row = db.execute(
+            "SELECT request,payload FROM paper_events WHERE portfolio=? AND source=?",
+            (self.portfolio, source),
+        ).fetchone()
+        if row:
+            require(row[0] == request, "conflicting replay")
+            return json.loads(row[1])
+
+    def _append(
+        self,
+        db,
+        event,
+        source,
+        request,
+        now,
+        kind,
+        frame=None,
+        qty="0",
+        price="0",
+        fee="0",
+    ):
+        instant(now)
+        require(now >= event["observed_ms"], "clock regression")
+        event.update(
+            schema=VERSION,
+            agent_id=self.agent,
+            mandate=self.mandate,
+            portfolio=self.portfolio,
+            candidate=digest(self.policy),
+            source_commit=self.policy["source_commit"],
+            listing=self.listing,
+            sequence=event["sequence"] + 1,
+            previous=event.pop("event_id"),
+            observed_ms=now,
+            kind=kind,
+            frame=frame,
+            fill_quantity=qty,
+            fill_price=price,
+            fee=fee,
+            order_rights=False,
+            mode="paper",
+            net=str(D(event["realized"]) - D(event["fees"]) - D(event["funding"])),
+        )
+        event["event_id"] = digest(event)
+        db.execute(
+            "INSERT INTO paper_events VALUES(?,?,?,?,?,?)",
+            (
+                self.portfolio,
+                event["sequence"],
+                request,
+                source,
+                event["event_id"],
+                json.dumps(event),
+            ),
+        )
+        return event
+
+    def submit(self, intent, envelope, now):
+        """Persist the proposal even for vetoes. No fills before VM2 acknowledgement."""
+        doc = envelope["receipt"]
+        risk = doc["result"]
+        require(
+            verify_receipt(doc)
+            and doc["producer"] == PRODUCER
+            and doc["milestone"] == "ARM-A-003"
+            and doc["source_commit"] == self.policy["source_commit"]
+            and hmac.compare_digest(
+                envelope["signature"], mac(self.keys["risk"], doc["receipt_digest"])
+            ),
+            "untrusted risk",
+        )
+        require(
+            risk["agent_id"] == self.agent
+            and risk["mandate"] == self.mandate
+            and risk["portfolio"] == self.portfolio
+            and risk["intent_id"] == intent.intent_id
+            and risk["order_digest"] == digest(vars(intent))
+            and risk["listing_id"] == self.listing
+            and risk["order_rights"] is False
+            and risk["observed_ms"] <= now,
+            "wrong risk binding",
+        )
+        with transaction(self.path) as db:
+            receipt = doc["receipt_digest"]
+            old = self._duplicate(db, intent.intent_id, receipt)
+            if old:
+                return old
+            stored = db.execute(
+                "SELECT envelope FROM paper_risk WHERE intent=?", (intent.intent_id,)
+            ).fetchone()
+            require(stored and json.loads(stored[0]) == envelope, "missing reservation")
+            s = self._head(db)
+            require(
+                not s["halt"] and not D(s["remaining"]) and self._confirmed(db, s),
+                "reconciliation required",
+            )
+            if D(s["quantity"]):
+                require(s["episode"] == risk["episode"], "open episode")
+            accepted = risk["status"] == "reserved"
+            signed = positive(intent.quantity) * (1 if intent.side == "buy" else -1)
+            if accepted:
+                require(
+                    intent.side in ("buy", "sell")
+                    and (signed * D(s["quantity"]) < 0) == intent.reduce_only
+                    and (
+                        not intent.reduce_only or abs(signed) <= abs(D(s["quantity"]))
+                    ),
+                    "invalid direction",
+                )
+            s.update(
+                episode=risk["episode"],
+                decision_id=risk["parent"],
+                intent_id=intent.intent_id,
+                risk=receipt,
+                order_digest=risk["order_digest"],
+                limit=intent.price,
+                remaining=str(signed) if accepted else "0",
+                eligible_ms=now + self.policy["latency_ms"],
+                expires_ms=risk["expires_ms"],
+                protecting=False,
+            )
+            if accepted and s["eligible_ms"] >= s["expires_ms"]:
+                s["remaining"] = "0"
+                kind = "expired"
+            else:
+                kind = "working" if accepted else "veto"
+            return self._append(db, s, intent.intent_id, receipt, now, kind)
+
+    def _quote(self, frame, now):
+        data = verify_frame(frame, self.keys["feed"], self.policy["source_commit"])
+        rows = [r for r in data["rows"] if r["listing_id"] == self.listing]
+        require(
+            len(rows) == 1
+            and rows[0]["state"] == "fresh"
+            and rows[0]["stream"] == "subscribed"
+            and set(data["inventory"].values()) == {"ok"},
+            "stale",
+        )
+        q = rows[0]["quote"]
+        stamp = q["exchange_time"]
+        require(
+            stamp <= q["receive_time"] <= data["as_of"] <= now
+            and now - stamp <= min(15000, self.terms["max_quote_age_ms"]),
+            "stale",
+        )
+        view = q["view"]
+        bid, ask = positive(view["bid"]), positive(view["ask"])
+        require(
+            bid < ask and positive(view["bid_size"]) and positive(view["ask_size"]),
+            "invalid depth",
+        )
+        return stamp, view
+
+    def tick(
+        self, now, frame=None, *, connected, quota_ok, journal_ok, manual_stop=False
+    ):
+        """Independent watchdog. Invoke on a timer even with no model or quotes."""
+        with transaction(self.path) as db:
+            s = self._head(db)
+            if not s["sequence"]:
+                return None
+            request = digest([now, frame, connected, quota_ok, journal_ok, manual_stop])
+            old = self._duplicate(db, request, request)
+            if old:
+                return old
+            require(now >= s["observed_ms"], "clock regression")
+            stamp, view, ref = 0, None, None
+            if frame:
+                try:
+                    stamp, view = self._quote(frame, now)
+                    ref = frame["receipt"]["receipt_digest"]
+                except (
+                    ValueError,
+                    ArithmeticError,
+                    KeyError,
+                    TypeError,
+                    AttributeError,
+                ):
+                    pass
+            reason = next(
+                (
+                    name
+                    for name, failed in (
+                        ("manual_stop", manual_stop is not False),
+                        ("expiry", now >= self.end),
+                        (
+                            "holding_limit",
+                            s["opened_ms"]
+                            and now
+                            >= s["opened_ms"] + self.terms["max_hold_seconds"] * 1000,
+                        ),
+                        ("disconnect", connected is not True),
+                        ("quota", quota_ok is not True),
+                        ("journal", journal_ok is not True),
+                        ("stale", not view),
+                        ("rules_expired", now >= self.env["expires_ms"]),
+                    )
+                    if failed
+                ),
+                None,
+            )
+            held = D(s["quantity"])
+            if stamp and stamp < s["last_quote_ms"]:
+                reason = "stale"
+                view = None
+                ref = None
+            fresh = view is not None and stamp > s["last_quote_ms"]
+            if fresh:
+                s["last_quote_ms"] = stamp
+            periods = 0
+            if held:
+                # Conservative reserve at every UTC funding boundary. Never credit predicted funding.
+                period = int(positive(self.env["funding_interval_hours"]) * 3600000)
+                periods = now // period - s["observed_ms"] // period
+                touch = (
+                    positive(view["bid" if held > 0 else "ask"])
+                    if view
+                    else D(s["entry"])
+                )
+                s["funding"] = str(
+                    D(s["funding"])
+                    + periods
+                    * abs(held)
+                    * max(touch, D(s["entry"]))
+                    * positive(self.env["funding_cap"])
+                )
+                pnl = (
+                    D(s["realized"])
+                    - D(s["fees"])
+                    - D(s["funding"])
+                    + held * (touch - D(s["entry"]))
+                )
+                s["peak"] = str(max(D(s["peak"]), pnl))
+                if (D(s["peak"]) - pnl) * 100 >= min(
+                    self.terms["daily_drawdown_usdt_cents"],
+                    self.terms["total_drawdown_usdt_cents"],
+                ):
+                    reason = reason or "loss"
+            if reason and not s["halt"]:
+                s["halt"] = reason
+                s["remaining"] = "0"
+                if held and self.policy["protection"] == "reduce_at_touch":
+                    s.update(
+                        protecting=True,
+                        remaining=str(-held),
+                        eligible_ms=now + self.policy["latency_ms"],
+                    )
+                return self._append(db, s, request, request, now, "halt", ref)
+            remaining = D(s["remaining"])
+            if not remaining or (s["halt"] and not s["protecting"]):
+                if held and (fresh or periods):
+                    return self._append(db, s, request, request, now, "mark", ref)
+                return None
+            if not s["protecting"] and now >= s["expires_ms"]:
+                s["remaining"] = "0"
+                return self._append(db, s, request, request, now, "expired", ref)
+            if not (
+                fresh
+                and connected is True
+                and stamp >= s["eligible_ms"]
+                and (s["protecting"] or self._confirmed(db, s))
+            ):
+                if (fresh and (held or stamp >= s["eligible_ms"])) or (
+                    held and periods
+                ):
+                    return self._append(db, s, request, request, now, "mark", ref)
+                return None
+            buy = remaining > 0
+            side = "ask" if buy else "bid"
+            tick = positive(self.env["listing"]["priceFilter"]["tickSize"])
+            step = positive(self.env["listing"]["lotSizeFilter"]["qtyStep"])
+            touch = positive(view[side])
+            raw = touch * (
+                1 + D(self.policy["impact_bps"]) * (1 if buy else -1) / 10000
+            )
+            price = (raw / tick).to_integral_value(
+                rounding=ROUND_CEILING if buy else ROUND_FLOOR
+            ) * tick
+            available = positive(view[side + "_size"]) // step * step
+            if (
+                price <= 0
+                or not available
+                or (
+                    not s["protecting"]
+                    and (price > D(s["limit"]) if buy else price < D(s["limit"]))
+                )
+            ):
+                return self._append(db, s, request, request, now, "no_fill", ref)
+            signed = min(abs(remaining), available) * (1 if buy else -1)
+            fee = abs(signed) * price * positive(self.env["fee_rate"])
+            fill(s, signed, price, fee)
+            s["remaining"] = str(remaining - signed)
+            if not held:
+                s["opened_ms"] = now
+            if not D(s["quantity"]):
+                s.update(opened_ms=0, protecting=False)
+            kind = (
+                "partial"
+                if D(s["remaining"])
+                else "filled"
+                if D(s["quantity"])
+                else "closed"
+            )
+            return self._append(
+                db,
+                s,
+                request,
+                request,
+                now,
+                kind,
+                ref,
+                str(signed),
+                str(price),
+                str(fee),
+            )
+
+    def pending(self):
+        with transaction(self.path) as db:
+            rows = db.execute(
+                "SELECT payload FROM paper_events WHERE portfolio=? AND event NOT IN (SELECT event FROM paper_ack) ORDER BY seq LIMIT 100",
+                (self.portfolio,),
+            ).fetchall()
+        for (payload,) in rows:
+            event = json.loads(payload)
+            yield {
+                "event": event,
+                "signature": mac(self.keys["execution"], "vm1:" + event["event_id"]),
+            }
+
+    def acknowledge(self, event_id, proof):
+        require(
+            hmac.compare_digest(proof, mac(self.keys["execution"], "vm2:" + event_id)),
+            "invalid acknowledgement",
+        )
+        with transaction(self.path) as db:
+            row = db.execute(
+                "SELECT payload FROM paper_events WHERE portfolio=? AND event=?",
+                (self.portfolio, event_id),
+            ).fetchone()
+            require(row, "unknown event")
+            s = json.loads(row[0])
+            if s["sequence"] > 1:
+                require(
+                    db.execute(
+                        "SELECT 1 FROM paper_ack WHERE event=?", (s["previous"],)
+                    ).fetchone(),
+                    "acknowledgement gap",
+                )
+            db.execute("INSERT OR IGNORE INTO paper_ack VALUES(?,?)", (event_id, proof))
+
+    def reconcile(self):
+        with transaction(self.path) as db:
+            s = self._head(db)
+            require(self._confirmed(db, s), "unconfirmed journal")
+            totals = {"quantity": "0", "entry": "0", "realized": "0", "fees": "0"}
+            previous = ZERO
+            for payload, proof in db.execute(
+                "SELECT payload,proof FROM paper_events LEFT JOIN paper_ack USING(event) WHERE portfolio=? ORDER BY seq",
+                (self.portfolio,),
+            ):
+                e = json.loads(payload)
+                event_id = e.pop("event_id")
+                require(
+                    previous == e["previous"]
+                    and digest(e) == event_id
+                    and proof == mac(self.keys["execution"], "vm2:" + event_id),
+                    "broken replay",
+                )
+                previous = event_id
+                if D(e["fill_quantity"]):
+                    fill(totals, D(e["fill_quantity"]), D(e["fill_price"]), D(e["fee"]))
+                require(
+                    all(D(e[k]) == D(v) for k, v in totals.items())
+                    and D(e["net"])
+                    == D(e["realized"]) - D(e["fees"]) - D(e["funding"]),
+                    "ledger mismatch",
+                )
+            require(not D(s["remaining"]), "working order")
+            if not s["sequence"]:
+                return s
+            db.execute(
+                "INSERT OR IGNORE INTO paper_reconciled VALUES(?,?)",
+                (s["intent_id"], s["event_id"]),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO paper_baselines VALUES(?)", (s["event_id"],)
+            )
+            require(
+                not db.execute(
+                    "SELECT 1 FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL AND intent NOT IN (SELECT intent FROM paper_reconciled)",
+                    (self.portfolio,),
+                ).fetchone(),
+                "open reservation",
+            )
+            return s
+
+    def seal(self, path, dataset_digest):
+        s = self.reconcile()
+        require(
+            not D(s["quantity"]) and s["sequence"] and not path.exists(), "not sealable"
+        )
+        journal = ProspectiveJournal(
+            path,
+            run_id=self.mandate,
+            bindings={
+                "candidate_digest": digest(self.policy),
+                "dataset_digest": dataset_digest,
+                "strategy_digest": digest(self.policy),
+                "cost_model_digest": digest(self.env),
+                "source_commit": self.policy["source_commit"],
+            },
+        )
+        with transaction(self.path) as db:
+            require(self._head(db) == s, "concurrent event")
+            for (payload,) in db.execute(
+                "SELECT payload FROM paper_events WHERE portfolio=? ORDER BY seq",
+                (self.portfolio,),
+            ):
+                e = json.loads(payload)
+                journal.append(
+                    "fill" if D(e["fill_quantity"]) else e["kind"],
+                    e | {"fee_cost": e["fee"]},
+                    event_id=e["event_id"],
+                    observed_at=instant(e["observed_ms"]).isoformat(),
+                )
+        return journal.seal()
