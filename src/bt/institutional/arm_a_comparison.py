@@ -204,6 +204,87 @@ def account(data):
     }
 
 
+def challenge_summary(data, books, originals):
+    """Intention-to-treat by immutable wake. Price failures as no exposure
+    only for this operational contrast. Never add them to A's signal book.
+    """
+    if not data["plan"].get("challenge"):
+        return None
+    result = {"simulated": True}
+    priced = books["cash"].keys()
+    for group in ("self", "challenge"):
+        cases = {
+            w["slot"]: w["audit"]
+            for w in data["windows"]
+            if w["audit"]["group"] == group
+        }
+        ids = sorted(cases.keys() & priced)
+        valid = [books["A"][i] for i in ids if i in books["A"]]
+        net = sum((v["net"] for v in valid), D(0))
+        result[group] = {
+            "assigned": len(cases),
+            "slots_digest": digest(sorted(cases)),
+            "priced": len(ids),
+            "no_signal": len(ids) - len(valid),
+            "net_usdt": str(net) if ids else None,
+            "mean_usdt": str(net / len(ids)) if ids else None,
+            "vetoes": sum(v["action"] == "veto" for v in valid),
+            "outcomes": dict(Counter(c["outcome"] for c in cases.values())),
+            "mean_latency_ms": mean(
+                [c["latency"] for c in cases.values() if "latency" in c]
+            ),
+            "reserved_cents": sum(c["reserved_cents"] for c in cases.values()),
+        }
+    cases = [w["audit"] for w in data["windows"] if w["audit"]["group"] == "challenge"]
+    selected = result["challenge"]
+    selected.update(
+        review_ms=mean([c["review_ms"] for c in cases if "review_ms" in c]),
+        extra_reserved_cents=sum(c["reserved_cents"] * 2 // 3 for c in cases),
+        revisions=sum(c.get("disposition") == "revise" for c in cases),
+        maintained=sum(c.get("disposition") == "maintain" for c in cases),
+        none_supported=sum(c.get("finding") == "none_supported" for c in cases),
+        unsupported_citations=sum(
+            c.get("finding") == "objection" and c.get("citation_valid") is False
+            for c in cases
+        ),
+    )
+    a, b = selected["mean_usdt"], result["self"]["mean_usdt"]
+    result["difference_per_window_usdt"] = (
+        str(D(a) - D(b)) if a is not None and b is not None else None
+    )
+    costs = (data["operations"] or {}).get("challenge_evidence")
+    result["after_inference_usdt"] = None
+    if costs and a is not None and b is not None:
+        for group in ("self", "challenge"):
+            values = result[group]
+            cost = D(costs[group + "_cost_micro_usdt"]) / 1000000
+            values["inference_usdt"] = str(cost)
+            values["mean_after_inference_usdt"] = str(
+                (D(values["net_usdt"]) - cost) / values["priced"]
+            )
+        result["after_inference_usdt"] = str(
+            D(selected["mean_after_inference_usdt"])
+            - D(result["self"]["mean_after_inference_usdt"])
+        )
+    # Same-slot what-if, excluding independent vetoes and incomplete reviews.
+    pairs = [
+        (orig["net"], books["A"][i]["net"])
+        for i, orig in sorted(originals.items())
+        if i in books["A"] and books["A"][i]["action"] != "veto"
+    ]
+
+    def total(values):
+        return str(sum(values, D(0))) if pairs else None
+
+    result["alternatives"] = {
+        "pairs": len(pairs),
+        "avoided_loss_usdt": total(max(0, min(y, 0) - min(x, 0)) for x, y in pairs),
+        "missed_gain_usdt": total(max(0, max(x, 0) - max(y, 0)) for x, y in pairs),
+        "net_change_usdt": total(y - x for x, y in pairs),
+    }
+    return result
+
+
 def evaluate(data, read_points):
     with localcontext() as ctx:
         ctx.prec = 60
@@ -224,6 +305,7 @@ def _evaluate(data, read_points):
         "envelope",
     )
     books = {name: {} for name in ROUTES}
+    originals = {}
     skipped = Counter()
     evidence = []
     seen = set()
@@ -310,6 +392,14 @@ def _evaluate(data, read_points):
             signals[route] = s
         for route, s in signals.items():
             books[route][i] = markout(p, s, quotes, market)
+        if p.get("challenge"):
+            audit = w["audit"]
+            if (
+                audit["group"] == "challenge"
+                and audit.get("original")
+                and audit.get("disposition")
+            ):
+                originals[i] = markout(p, audit["original"], quotes, market)
         evidence.append(
             {
                 "slot": i,
@@ -321,6 +411,11 @@ def _evaluate(data, read_points):
     skipped["no_eligible_anchor"] = matured - len(seen)
     actual = account(data)
     blockers = []
+    challenge = challenge_summary(data, books, originals)
+    if challenge and challenge["difference_per_window_usdt"] is None:
+        blockers.append("missing_challenge_group")
+    if challenge and not (data["operations"] or {}).get("challenge_evidence"):
+        blockers.append("missing_challenge_evidence")
     if matured != 720:
         blockers.append("window_open")
     if actual["open_or_pending"]:
@@ -359,6 +454,7 @@ def _evaluate(data, read_points):
         "matured": matured,
         "skipped": dict(skipped),
         "paper_account": actual,
+        "challenge": challenge,
         "hypothetical": {
             name: stats(list(rows.values()))
             | {"coverage_pct": str(D(len(rows)) * 100 / matured) if matured else None}

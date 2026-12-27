@@ -183,3 +183,72 @@ def test_full_calendar_and_execution_exclusions():
     assert evaluate(data, read)["skipped"]["drift"] == 720
     points[1].update(ms=65001, as_of=65001)
     assert evaluate(data, read)["skipped"]["missing_quote"] == 720
+
+
+def test_randomized_challenge_alternatives_and_failures():
+    data, points = fixture()
+    data["plan"]["challenge"] = {"sample_bps": 5000}
+    data["cohort"] = digest(data["plan"])
+    for i, w in enumerate(data["windows"]):
+        if i == 2:
+            w["audit"] = {
+                "group": "self",
+                "outcome": "journaled",
+                "reserved_cents": 10,
+                "latency": 1000,
+            }
+            continue
+        signal = w["signals"]["A"]
+        w["audit"] = {
+            "group": "challenge",
+            "outcome": "journaled",
+            "reserved_cents": 30,
+            "latency": 1000,
+            "finding": "objection",
+            "citation_valid": True,
+            "disposition": "revise",
+            "review_ms": 300,
+            "original": signal.copy(),
+        }
+        signal.update(action="abstain", side=0)
+
+    def result():
+        return evaluate(data, lambda *_: points)["challenge"]
+
+    report = result()
+    assert report["simulated"] and report["challenge"]["revisions"] == 2
+    assert report["challenge"]["extra_reserved_cents"] == 40
+    assert D(report["difference_per_window_usdt"]) == -D("3.93175")
+    assert report["after_inference_usdt"] is None
+    data["operations"] = {
+        "effort": {},
+        "violations": 0,
+        "unauthorized_orders": 0,
+        "reconciled": True,
+        "shutdown_tested": True,
+        "challenge_evidence": {
+            "self_cost_micro_usdt": 10000,
+            "challenge_cost_micro_usdt": 60000,
+            "unsupported_objections": 0,
+        },
+    }
+    assert D(result()["after_inference_usdt"]) == -D("3.95175")
+    a = report["alternatives"]
+    assert D(a["missed_gain_usdt"]) == D("3.93175")
+    assert D(a["avoided_loss_usdt"]) == D("6.06175")
+    assert D(a["net_change_usdt"]) == D("2.13")
+    data["windows"][0]["signals"]["A"]["action"] = "veto"
+    del data["windows"][1]["signals"]["A"]
+    data["windows"][1]["audit"].update(
+        outcome="invalid", citation_valid=False, disposition=None
+    )
+    report = result()
+    assert report["alternatives"]["pairs"] == 0
+    assert report["alternatives"]["avoided_loss_usdt"] is None
+    assert report["challenge"]["unsupported_citations"] == 1
+    assert report["challenge"]["vetoes"] == 1
+    assert report["challenge"]["no_signal"] == 1
+    assert report["challenge"]["priced"] == 2
+    data["windows"].pop()
+    assert result()["difference_per_window_usdt"] is None
+    assert "missing_challenge_group" in evaluate(data, lambda *_: points)["blockers"]
