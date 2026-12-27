@@ -1,0 +1,377 @@
+"""ARM-A-008. Read-only comparison of prospective signals and reconciled paper evidence.
+
+Markouts are hypothetical, fixed-notional, non-compounding observations.
+Only the ARM-A-005 ledger contributes simulated fills.
+"""
+
+from collections import Counter
+from decimal import Decimal as D
+from decimal import localcontext
+from itertools import combinations
+from math import ceil
+
+from .arm_a_execution import require
+from .arm_a_reflection import PROBABILITY, ledger, price
+from .receipt import digest
+
+VERSION = "arm-a-008/v1"
+HOUR = 3600000
+DAY = 24 * HOUR
+ROUTES = ("A", "cash", "rule", "B", "C")
+
+
+def mean(values):
+    return str(sum(values, D(0)) / len(values)) if values else None
+
+
+def stats(rows):
+    if not rows:
+        return {"windows": 0, "net_usdt": None}
+    pnl = [r["net"] for r in rows]
+    peak = equity = draw = D(0)
+    for value in pnl:
+        equity += value
+        peak = max(peak, equity)
+        draw = max(draw, peak - equity)
+    ordered = sorted(r["latency"] for r in rows)
+    return {
+        "p95_latency_ms": ordered[ceil(len(rows) * 0.95) - 1],
+        "windows": len(rows),
+        "net_usdt": str(equity),
+        "drawdown_usdt": str(draw),
+        "worst_usdt": str(min(pnl)),
+        "worst_5pct_mean_usdt": mean(sorted(pnl)[: ceil(len(rows) / 20)]),
+        "turnover_usdt": str(sum(r["turnover"] for r in rows)),
+        "cost_usdt": str(sum(r["cost"] for r in rows)),
+        "abstentions": sum(r["action"] == "abstain" for r in rows),
+        "brier": mean([r["brier"] for r in rows if r["brier"] is not None]),
+        "scored_forecasts": sum(r["brier"] is not None for r in rows),
+        "mean_latency_ms": mean([r["latency"] for r in rows]),
+    }
+
+
+def pair(left, right):
+    ids = sorted(left.keys() & right.keys())
+    a, b = ([source[i] for i in ids] for source in (left, right))
+    bets = [
+        (x, y)
+        for x, y in zip(a, b, strict=True)
+        if x["side"] and y["side"] and x["listing"] == y["listing"]
+    ]
+    return {
+        "overlap": len(ids),
+        "left": stats(a),
+        "right": stats(b),
+        "delta_usdt": str(sum(x["net"] - y["net"] for x, y in zip(a, b, strict=True)))
+        if ids
+        else None,
+        "same_listing_bets": len(bets),
+        "same_direction": sum(x["side"] == y["side"] for x, y in bets),
+        "opposite_direction": sum(x["side"] != y["side"] for x, y in bets),
+        "windows_digest": digest(ids),
+    }
+
+
+def controls(market):
+    # Strongest normalized top-of-book size imbalance. Lexicographic tie break.
+    ranks = []
+    for name, row in sorted(market.items()):
+        bid, ask = (D(row["view"][k]) for k in ("bid_size", "ask_size"))
+        require(min(bid, ask) > 0, "invalid depth")
+        value = (bid - ask) / (bid + ask)
+        ranks.append((name, value))
+    listing, value = max(ranks, key=lambda pair: abs(pair[1]))
+    side = 0 if abs(value) < D("0.2") else (1 if value > 0 else -1)
+
+    def signal(direction):
+        return {
+            "action": "enter" if direction else "abstain",
+            "listing": listing,
+            "side": direction,
+            "latency": 0,
+            "probability_ppm": None,
+        }
+
+    return {"cash": signal(0), "rule": signal(side)}
+
+
+def quote(samples, name, revision, target, age, after):
+    eligible = [
+        p
+        for p in samples
+        if p["listing"] == name
+        and p["revision"] == revision
+        and after < p["ms"] <= p["as_of"] <= target
+        and target - p["ms"] <= age
+    ]
+    if not eligible:
+        return None
+    p = max(eligible, key=lambda p: (p["ms"], p["as_of"], p["frame"]))
+    v = p["view"]
+    require(
+        D(v["ask"]) > D(v["bid"]) > 0 and min(D(v["ask_size"]), D(v["bid_size"])) > 0,
+        "invalid quote",
+    )
+    return p
+
+
+def first_after(samples, name, revision, target, age):
+    eligible = [
+        p
+        for p in samples
+        if p["listing"] == name
+        and p["revision"] == revision
+        and target <= p["ms"] <= p["as_of"] <= target + age
+    ]
+    if not eligible:
+        return None
+    p = min(eligible, key=lambda p: (p["as_of"], p["ms"], p["frame"]))
+    return quote([p], name, revision, p["as_of"], age, target - 1)
+
+
+def markout(plan, signal, quotes, origin):
+    name = signal["listing"]
+    side = signal["side"]
+    require(
+        name in quotes
+        and side in (-1, 0, 1)
+        and (signal["action"] == "enter") == bool(side),
+        "unbound signal",
+    )
+    entry, exit_point = quotes[name]
+    x, y = entry["view"], exit_point["view"]
+    probability = signal.get("probability_ppm")
+    score = None
+    defined = PROBABILITY.fullmatch(signal.get("forecast", "").partition(" | ")[0])
+    if defined:
+        probability = D(defined[1]) * 1000000
+    if probability is not None:
+        require(0 <= probability <= 1000000, "probability")
+        score = (
+            D(probability) / 1000000 - int(price(y) > price(origin[name]["view"]))
+        ) ** 2
+    size = D(plan["notional_cents"]) / 100
+    qty = size / price(x) if side else D(0)
+    start, end = ("ask", "bid") if side > 0 else ("bid", "ask")
+    gross = side * qty * (price(y) - price(x))
+    touch = side * qty * (D(y[end]) - D(x[start]))
+    turnover = qty * (D(x[start]) + D(y[end]))
+    cost = (
+        gross
+        - touch
+        + turnover * (D(plan["fee_ppm"]) / 1000000 + D(plan["impact_bps"]) / 10000)
+    )
+    return {
+        "net": gross - cost,
+        "cost": cost,
+        "turnover": turnover,
+        "side": side,
+        "listing": name,
+        "action": signal["action"],
+        "latency": signal["latency"],
+        "brier": score,
+    }
+
+
+def account(data):
+    events = data["events"]
+    path = ledger({"events": events, "corrections": data["corrections"]})
+    last = path[-1] if path else {}
+    unresolved = bool(
+        events
+        and (
+            D(events[-1]["quantity"])
+            or D(events[-1]["remaining"])
+            or events[-1]["protecting"]
+        )
+    )
+    net = D(last.get("gross", 0)) - D(last.get("fees", 0)) - D(last.get("funding", 0))
+    return {
+        "net_usdt": str(net) if path else None,
+        "fees_usdt": last.get("fees"),
+        "funding_usdt": last.get("funding"),
+        "fills": sum(p["fill"] is not None for p in path),
+        "closes": sum(p["kind"] == "closed" for p in path),
+        "turnover_usdt": str(
+            sum(
+                abs(D(e["fill_quantity"])) * D(p["fill"])
+                for e, p in zip(events, path, strict=True)
+                if p["fill"]
+            )
+        ),
+        "open_or_pending": unresolved,
+        "corrected_fills": len(data["corrections"]),
+    }
+
+
+def evaluate(data, read_points):
+    with localcontext() as ctx:
+        ctx.prec = 60
+        return _evaluate(data, read_points)
+
+
+def _evaluate(data, read_points):
+    p = data["plan"]
+    require(
+        p["version"] == VERSION
+        and p["end"] - p["start"] == 30 * DAY
+        and p["scoring"] == "hourly-touch-v1",
+        "unrecognized protocol",
+    )
+    require(
+        0 < p["notional_cents"] <= p["exposure_cents"] <= p["equity_cents"]
+        and 0 < p["latency_ms"] < p["horizon_ms"] <= HOUR // 2,
+        "envelope",
+    )
+    books = {name: {} for name in ROUTES}
+    skipped = Counter()
+    evidence = []
+    seen = set()
+    require(
+        data["cohort"] == digest(p) and p["start"] <= data["as_of"] <= p["end"],
+        "invalid registration",
+    )
+    matured = min(720, max(0, (data["as_of"] - p["start"]) // HOUR))
+    for w in sorted(data["windows"], key=lambda x: x["slot"]):
+        i = w["slot"]
+        start = p["start"] + i * HOUR
+        t = w["cutoff"]
+        require(
+            0 <= i < matured and i not in seen and start <= t < start + 300000,
+            "duplicate or out-of-window cutoff",
+        )
+        seen.add(i)
+        entry = w["deadline"] + p["latency_ms"]
+        end = t + p["horizon_ms"]
+        require(
+            t < w["deadline"] <= t + p["reasoning_ms"] and entry < end <= data["as_of"],
+            "invalid timing",
+        )
+        market = {r["listing"]: r for r in w["market"]}
+        if (
+            len(market) != len(w["market"])
+            or sorted(market) != p["universe"]
+            or any(
+                not {"bid", "ask", "bid_size", "ask_size"} <= r["view"].keys()
+                or not 0 <= t - r["exchange_time"] <= p["age_ms"]
+                for r in market.values()
+            )
+        ):
+            skipped["incomplete_snapshot"] += 1
+            continue
+        # Avoid funding assumptions by excluding any UTC hour boundary.
+        if entry // HOUR != end // HOUR:
+            skipped["funding_boundary"] += 1
+            continue
+        quotes = {}
+        for name, r in market.items():
+            allowance = p["execution_ms"] - p["latency_ms"]
+            points = list(read_points(name, entry, entry + allowance))
+            points.extend(read_points(name, end - p["age_ms"], end))
+            quotes[name] = (
+                first_after(points, name, r["revision"], entry, allowance),
+                quote(
+                    points, name, r["revision"], end, p["age_ms"], entry + p["age_ms"]
+                ),
+            )
+        if any(not x or not y for x, y in quotes.values()):
+            skipped["missing_quote"] += 1
+            continue
+        if any(
+            D(v["view"][side + "_size"]) * price(v["view"]) * 100 < p["notional_cents"]
+            for q in quotes.values()
+            for v in q
+            for side in ("bid", "ask")
+        ):
+            skipped["thin_depth"] += 1
+            continue
+        if any(
+            abs(price(q[0]["view"]) - price(market[name]["view"])) * 10000
+            > p["max_drift_bps"] * price(market[name]["view"])
+            for name, q in quotes.items()
+        ):
+            skipped["drift"] += 1
+            continue
+        signals = controls(market)
+        for route, s in w["signals"].items():
+            require(route in ("A", "B", "C"), "unknown arm")
+            if route != "A":
+                source = p["sources"].get(route)
+                require(
+                    source
+                    and s["candidate"] == source["candidate"]
+                    and source["start"] <= t
+                    and end <= source["end"],
+                    "outside prospective overlap",
+                )
+            if not 0 <= s["latency"] <= w["deadline"] - t:
+                skipped[route + "_late"] += 1
+                continue
+            signals[route] = s
+        for route, s in signals.items():
+            books[route][i] = markout(p, s, quotes, market)
+        evidence.append(
+            {
+                "slot": i,
+                "anchor": w["anchor"],
+                "frames": {k: [v["frame"] for v in q] for k, q in quotes.items()},
+                "routes": sorted(signals),
+            }
+        )
+    skipped["no_eligible_anchor"] = matured - len(seen)
+    actual = account(data)
+    blockers = []
+    if matured != 720:
+        blockers.append("window_open")
+    if actual["open_or_pending"]:
+        blockers.append("unreconciled_position")
+    if len(books["A"]) * 100 < 720 * p["minimum_coverage_pct"]:
+        blockers.append("insufficient_coverage")
+    if data["diagnostics"]["outcomes"].get("protocol_mismatch"):
+        blockers.append("protocol_mismatch")
+    for route in p["sources"]:
+        if not books["A"].keys() & books[route].keys():
+            blockers.append(route + "_no_overlap")
+    if data["failures"]:
+        blockers.append("failed_variant")
+    if data["operations"] is None:
+        blockers.append("operational_evidence_missing")
+    else:
+        ops = data["operations"]
+        if any(
+            v["operator_seconds"] is None or v["spend_cents"] is None
+            for v in ops["effort"].values()
+        ):
+            blockers.append("missing_effort")
+        if (
+            not ops["reconciled"]
+            or not ops["shutdown_tested"]
+            or ops["unauthorized_orders"]
+            or ops["violations"]
+        ):
+            blockers.append("operational_gate")
+    return {
+        "version": VERSION,
+        "input_digest": digest(data),
+        "cohort": data["cohort"],
+        "as_of": data["as_of"],
+        "expected": 720,
+        "matured": matured,
+        "skipped": dict(skipped),
+        "paper_account": actual,
+        "hypothetical": {
+            name: stats(list(rows.values()))
+            | {"coverage_pct": str(D(len(rows)) * 100 / matured) if matured else None}
+            for name, rows in books.items()
+        },
+        "pairs": {
+            a + "-" + b: pair(books[a], books[b]) for a, b in combinations(ROUTES, 2)
+        },
+        "windows": evidence,
+        "operations": data["operations"],
+        "diagnostics": data["diagnostics"],
+        "failures": data["failures"],
+        "blockers": blockers,
+        "expansion_authorized": False,
+        "order_rights": False,
+    }
