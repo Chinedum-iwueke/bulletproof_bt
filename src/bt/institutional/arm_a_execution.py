@@ -175,10 +175,38 @@ class PaperBook:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS paper_baselines(event TEXT PRIMARY KEY)"
             )
-            for name in ("experiment", "paper_events", "paper_ack", "paper_baselines"):
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS isolated_control(singleton INTEGER PRIMARY KEY CHECK(singleton=1), mandate TEXT NOT NULL)"
+            )
+            for name in (
+                "experiment",
+                "paper_events",
+                "paper_ack",
+                "paper_baselines",
+                "isolated_control",
+            ):
                 for op in ("UPDATE", "DELETE"):
                     db.execute(f"""CREATE TRIGGER IF NOT EXISTS deny_{name}_{op} BEFORE {op} ON {name}
                         BEGIN SELECT RAISE(ABORT,'immutable'); END""")
+            # Bind the entire database even across supervisor restarts. Existing
+            # books retain their original immutable registration bytes.
+            if self.exp and self.exp["cohort"] == "self_managed":
+                require(
+                    not db.execute(
+                        "SELECT 1 FROM experiment WHERE portfolio != ?",
+                        (self.portfolio,),
+                    ).fetchone(),
+                    "isolated control requires a private book",
+                )
+                db.execute(
+                    "INSERT OR IGNORE INTO isolated_control VALUES(1,?)",
+                    (self.mandate,),
+                )
+            owner = db.execute("SELECT mandate FROM isolated_control").fetchone()
+            require(
+                not owner or owner[0] == self.mandate,
+                "isolated control requires a private book",
+            )
             registration = json.dumps(
                 {
                     "policy": policy,
@@ -276,6 +304,8 @@ class PaperBook:
             mode="paper",
             net=str(D(event["realized"]) - D(event["fees"]) - D(event["funding"])),
         )
+        if frame is None:
+            event.pop("valuation", None)
         event["event_id"] = digest(event)
         db.execute(
             "INSERT INTO paper_events VALUES(?,?,?,?,?,?)",
@@ -440,6 +470,12 @@ class PaperBook:
                 "lot_nanos": exact(lot["qtyStep"], 10**9),
                 "minimum_cents": exact(lot["minNotionalValue"], 100),
                 "taker_fee_ppm": exact(env["fee_rate"], 10**6),
+                "maintenance_ppm": exact(
+                    max(positive(t["maintenance_margin_rate"]) for t in env["tiers"]),
+                    10**6,
+                ),
+                "funding_cap_ppm": exact(env["funding_cap"], 10**6),
+                "funding_period_ms": exact(env["funding_interval_hours"], 3600000),
             }
         with transaction(self.path) as db:
             state = self._head(db)
@@ -548,6 +584,15 @@ class PaperBook:
             fresh = view is not None and stamp > s["last_quote_ms"]
             if fresh:
                 s["last_quote_ms"] = stamp
+            if self.exp and view and ref:
+                s["valuation"] = {
+                    "mark": view["markPrice"],
+                    "maintenance_rate": str(
+                        max(
+                            positive(t["maintenance_margin_rate"]) for t in env["tiers"]
+                        )
+                    ),
+                }
             periods = 0
             if held:
                 # Conservative reserve at every UTC funding boundary. Never credit predicted funding.

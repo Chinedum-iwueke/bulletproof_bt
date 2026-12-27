@@ -511,6 +511,31 @@ def test_control_liquidation_latches_with_deficit(tmp_path):
     assert closed["kind"] == "closed" and Decimal(closed["net"]) < -300
     ack(book)
     assert book.reconcile()["halt"] == "liquidation"
+    from bt.institutional.arm_a_comparison import account
+    from contextlib import closing
+    import sqlite3
+    import json
+
+    with closing(sqlite3.connect(book.path)) as db:
+        events = [
+            json.loads(r[0])
+            for r in db.execute("SELECT payload FROM paper_events ORDER BY seq")
+        ]
+    data = {
+        "events": events,
+        "corrections": [],
+        "as_of": MS + 400,
+        "plan": {"age_ms": 1000, "equity_cents": 30000},
+    }
+    summary = account(data)["risk"]
+    assert summary["insolvent"] and summary["liquidations"] == 1
+    assert (
+        summary["near_liquidation_ms"] == 100 and summary["observed_position_ms"] == 200
+    )
+    assert (
+        Decimal(summary["return_pct"]) < -100
+        and Decimal(summary["tail_5pct_usdt"]) < -300
+    )
     with pytest.raises(ValueError, match="unreconciled book"):
         book.preflight(gap(400), ctx["exam"], MS + 400)
 
@@ -530,13 +555,15 @@ def test_exam_must_match_before_decision(tmp_path):
 ETH = "bybit:linear:ETHUSDT"
 
 
-def test_basket_shared_book_and_binding(tmp_path):
+@pytest.mark.parametrize("cohort", ["generalist", "self_managed"])
+def test_basket_shared_book_and_binding(tmp_path, cohort):
     path = tmp_path / "basket"
     proof = {}
     book, reopen, ctx, intent, risk, grant = fixture(
-        path, cohort="generalist", basket=True, preflight=proof
+        path, cohort=cohort, basket=True, preflight=proof
     )
     assert set(proof["rules"]) == {KEY, ETH}
+    assert proof["rules"][ETH]["maintenance_ppm"] > 0
     assert risk["receipt"]["result"]["listing_id"] == ETH
     with pytest.raises(ValueError, match="qualification_mismatch"):
         book.preflight(ctx["frame"], {"BTCUSDT": ctx["exam"]["BTCUSDT"]}, NOW)
@@ -570,3 +597,39 @@ def test_basket_shared_book_and_binding(tmp_path):
     frame["receipt"]["result"]["as_of"] = MS + 200
     resign(frame, KEYS["feed"])
     assert book.tick(MS + 200, frame, manual_stop=True, **OK)["listing"] == ETH
+
+
+def test_signed_control_still_requires_isolation(tmp_path):
+    from bt.institutional.arm_a_risk import experimental_admission
+
+    _, _, ctx, _, _, grant = fixture(tmp_path / "control", cohort="self_managed")
+    keys = KEYSET | {"experiment": b"experiment" * 5}
+    for section, field, value in [
+        ("registration", "slot", 4),
+        ("terms", "max_hold_seconds", 3600),
+        ("paper_risk", "leverage", 2),
+        ("paper_risk", "loss_cents", 500),
+        ("experiment", "challenge", {"sample_bps": 50}),
+    ]:
+        contract = deepcopy(grant["proposal"])
+        scope = contract[section] if section in contract else contract["terms"][section]
+        scope[field] = value
+        token = mac(keys["experiment"], "arm-a-experiment/v1:" + digest(contract))
+        with pytest.raises(ValueError, match="invalid_experiment"):
+            experimental_admission(contract, token, keys, ctx["commit"])
+
+
+@pytest.mark.parametrize("first", ["self_managed", "generalist"])
+def test_control_cannot_share_a_book(tmp_path, first):
+    path = tmp_path / "shared"
+    _, reopen, *_ = fixture(path, cohort=first)
+    book, _, _, _, _, grant = fixture(
+        tmp_path / "other",
+        cohort="generalist" if first == "self_managed" else "self_managed",
+    )
+    contract = deepcopy(grant["proposal"])
+    contract["terms"]["paper_risk"]["portfolio"] = str(uuid4())
+    token = mac(book.keys["experiment"], "arm-a-experiment/v1:" + digest(contract))
+    with pytest.raises(ValueError, match="private book"):
+        PaperBook(path, contract, book.policy, None, book.env, book.keys, admission=token)
+    reopen()

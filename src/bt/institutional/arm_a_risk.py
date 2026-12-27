@@ -7,7 +7,7 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal as D, ROUND_CEILING, localcontext
 from uuid import UUID
 
@@ -48,6 +48,39 @@ def mac(key, value):
     return hmac.digest(key, value.encode(), "sha256").hex()
 
 
+def isolated_endowment(contract):
+    terms = contract["terms"]
+    reg = contract["registration"]
+    exp = terms["experiment"]
+    control = exp["cohort"] == "self_managed"
+    if (reg["slot"] == 5) != control:
+        return False
+    if not control:
+        return True
+    policy = terms["paper_risk"]
+    return (
+        not exp.get("policy")
+        and not exp.get("challenge")
+        and policy["leverage"] == 1
+        and datetime.fromisoformat(terms["end"])
+        - datetime.fromisoformat(terms["start"])
+        == timedelta(seconds=terms["max_hold_seconds"])
+        and {
+            policy[k]
+            for k in ("gross_cents", "net_cents", "cluster_cents", "loss_cents")
+        }
+        | {
+            terms[k]
+            for k in (
+                "max_exposure_usdt_cents",
+                "daily_drawdown_usdt_cents",
+                "total_drawdown_usdt_cents",
+            )
+        }
+        == {reg["virtual_usdt_cents"]}
+    )
+
+
 def experimental_admission(contract, token, keys, commit):
     terms = contract["terms"]
     exp = terms.get("experiment")
@@ -68,7 +101,7 @@ def experimental_admission(contract, token, keys, commit):
         or terms["paper_risk"]["max_orders"] != 1
         or exp["cohort"] not in ("generalist", "architect", "self_managed")
         or (exp["cohort"] == "architect") != bool(exp.get("policy"))
-        or (exp["cohort"] == "self_managed" and exp.get("challenge"))
+        or not isolated_endowment(contract)
     ):
         raise ValueError("invalid_experiment")
     return digest(["arm-a-experiment/v1", token])

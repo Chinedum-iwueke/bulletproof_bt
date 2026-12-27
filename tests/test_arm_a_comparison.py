@@ -252,3 +252,37 @@ def test_randomized_challenge_alternatives_and_failures():
     data["windows"].pop()
     assert result()["difference_per_window_usdt"] is None
     assert "missing_challenge_group" in evaluate(data, lambda *_: points)["blockers"]
+
+
+def test_self_managed_comparison_keeps_only_identical_risk_and_clocks():
+    data, points = fixture()
+    data["plan"].update(parent="p", challenged_peer="q")
+    data["cohort"] = digest(data["plan"])
+    data["peers"] = {}
+    for role, pin in (("architect", "p"), ("challenged", "q")):
+        peer = data["peers"][role] = {"signals": {}, "cohort": pin, "failed": False}
+        for w in data["windows"]:
+            w["snapshot"] = w["anchor"]
+            peer["signals"][w["anchor"]] = {
+                "snapshot": w["snapshot"],
+                "cutoff": w["cutoff"],
+                "deadline": w["deadline"],
+                "anchor": role + w["anchor"],
+                "signal": w["signals"]["A"] | {"action": "abstain", "side": 0},
+            }
+    s = data["peers"]["architect"]["signals"]
+    s["1"]["snapshot"] = "other"
+    s["2"]["signal"].update(side=1, action="enter", listing="ETH")
+    report = evaluate(data, lambda *_: points)
+    assert report["control"]["count"] == 1
+    assert D(report["control"]["net_usdt"]["self_managed"]) == D("3.93175")
+    assert D(report["control"]["net_usdt"]["architect"]) == 0
+    assert "insufficient_matched_risk" in report["blockers"]
+    s["0"]["deadline"] += 1
+    data["peers"]["challenged"]["failed"] = True
+    report = evaluate(data, lambda *_: points)
+    assert (
+        report["control"]["count"] == 0
+        and report["control"]["net_usdt"]["architect"] is None
+    )
+    assert "failed_control_peer" in report["blockers"]

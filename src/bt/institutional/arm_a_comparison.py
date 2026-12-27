@@ -173,6 +173,126 @@ def markout(plan, signal, quotes, origin):
     }
 
 
+def risk_path(plan, events, path):
+    """Corrected equity on signed marks. Gaps never become safe time."""
+    initial = D(plan["equity_cents"]) / 100
+    peak = initial
+    drawdown = D(0)
+    last_close = D(0)
+    losses = []
+    leverage = []
+    observed = near = unknown = liquidations = 0
+    insolvent = False
+    equity = initial
+    for i, (event, row) in enumerate(zip(events, path, strict=True)):
+        held = D(row["quantity"])
+        pnl = D(row["gross"]) - D(row["fees"]) - D(row["funding"])
+        liquidation = event["kind"] == "halt" and event["halt"] == "liquidation"
+        liquidations += int(liquidation)
+        if held:
+            due = events[i + 1]["observed_ms"] if i + 1 < len(events) else plan["as_of"]
+            elapsed = max(0, due - row["ms"])
+            valuation = event.get("valuation")
+            if not valuation:
+                unknown += elapsed
+                equity = None
+                continue
+            mark = D(valuation["mark"])
+            rate = D(valuation["maintenance_rate"])
+            require(mark > 0 and 0 < rate < 1, "invalid margin evidence")
+            gross = abs(held) * mark
+            equity = initial + pnl + held * (mark - D(row["entry"]))
+            if equity > 0:
+                leverage.append(gross / equity)
+            duration = min(
+                elapsed, max(0, event["last_quote_ms"] + plan["age_ms"] - row["ms"])
+            )
+            observed += duration
+            unknown += elapsed - duration
+            if equity <= gross * rate * D("1.2"):
+                near += duration
+        else:
+            equity = initial + pnl
+            if row["kind"] == "closed":
+                losses.append(pnl - last_close)
+                last_close = pnl
+        peak = max(peak, equity)
+        drawdown = max(drawdown, peak - equity)
+        insolvent |= equity <= 0
+    return {
+        "return_pct": str((equity - initial) * 100 / initial)
+        if equity is not None and events
+        else None,
+        "marked_equity_usdt": str(equity) if equity is not None and events else None,
+        "drawdown_usdt": str(drawdown) if events else None,
+        "tail_5pct_usdt": mean(sorted(losses)[: ceil(len(losses) / 20)]),
+        "peak_effective_leverage": str(max(leverage)) if leverage else None,
+        "observed_position_ms": observed,
+        "unknown_position_ms": unknown,
+        "near_liquidation_ms": near if observed else None,
+        "liquidations": liquidations,
+        "insolvent": insolvent,
+        "halt": events[-1]["halt"] if events else None,
+    }
+
+
+def match_window(plan, w, peers, signals, quotes, market):
+    if "A" not in signals:
+        return None
+    trio = {"self_managed": signals["A"]}
+    anchors = {"self_managed": w["anchor"]}
+    for role, peer in peers.items():
+        item = peer["signals"].get(str(w["slot"]))
+        if not item or item["snapshot"] != w["snapshot"]:
+            return None
+        # Both execution marks must be usable on every participant's clock.
+        earliest = item["deadline"] + plan["latency_ms"]
+        latest = item["deadline"] + plan["execution_ms"]
+        end = item["cutoff"] + plan["horizon_ms"]
+        if any(
+            not earliest <= x["ms"] <= x["as_of"] <= latest
+            or not end - plan["age_ms"] <= y["ms"] <= y["as_of"] <= end
+            for x, y in quotes.values()
+        ):
+            return None
+        trio[role] = item["signal"]
+        anchors[role] = item["anchor"]
+    # Equal magnitude for a common price shock. Keep abstentions and vetoes
+    # flat. Different risky instruments lack a common unit of risk here.
+    if len({s["listing"] for s in trio.values() if s["side"]}) > 1:
+        return None
+    return {
+        "slot": w["slot"],
+        "anchors": anchors,
+        "net": {
+            k: str(markout(plan, s, quotes, market)["net"]) for k, s in trio.items()
+        },
+        "marks": {
+            k: [x["ms"], x["as_of"], y["ms"], y["as_of"]]
+            for k, (x, y) in quotes.items()
+        },
+    }
+
+
+def control_result(plan, peers, matches):
+    require(
+        set(peers) == {"architect", "challenged"}
+        and peers["architect"]["cohort"] == plan["parent"]
+        and peers["challenged"]["cohort"] == plan["challenged_peer"],
+        "unbound controls",
+    )
+    return {
+        "simulated": True,
+        "count": len(matches),
+        "notional_cents": plan["notional_cents"],
+        "net_usdt": {
+            role: str(sum(D(m["net"][role]) for m in matches)) if matches else None
+            for role in ("self_managed", "architect", "challenged")
+        },
+        "slots_digest": digest([m["slot"] for m in matches]),
+    }
+
+
 def account(data):
     events = data["events"]
     path = ledger({"events": events, "corrections": data["corrections"]})
@@ -187,6 +307,7 @@ def account(data):
     )
     net = D(last.get("gross", 0)) - D(last.get("fees", 0)) - D(last.get("funding", 0))
     return {
+        "risk": risk_path(data["plan"] | {"as_of": data["as_of"]}, events, path),
         "net_usdt": str(net) if path else None,
         "fees_usdt": last.get("fees"),
         "funding_usdt": last.get("funding"),
@@ -308,6 +429,7 @@ def _evaluate(data, read_points):
     originals = {}
     skipped = Counter()
     evidence = []
+    matches = []
     seen = set()
     require(
         data["cohort"] == digest(p) and p["start"] <= data["as_of"] <= p["end"],
@@ -400,8 +522,14 @@ def _evaluate(data, read_points):
                 and audit.get("disposition")
             ):
                 originals[i] = markout(p, audit["original"], quotes, market)
+        match = None
+        if p.get("challenged_peer"):
+            match = match_window(p, w, data["peers"], signals, quotes, market)
+            if match:
+                matches.append(match)
         evidence.append(
             {
+                **({"match": match} if match else {}),
                 "slot": i,
                 "anchor": w["anchor"],
                 "frames": {k: [v["frame"] for v in q] for k, q in quotes.items()},
@@ -411,6 +539,19 @@ def _evaluate(data, read_points):
     skipped["no_eligible_anchor"] = matured - len(seen)
     actual = account(data)
     blockers = []
+    control = None
+    if p.get("challenged_peer"):
+        control = control_result(p, data["peers"], matches)
+        if len(matches) * 100 < 720 * p["minimum_coverage_pct"]:
+            blockers.append("insufficient_matched_risk")
+        if any(peer["failed"] for peer in data["peers"].values()):
+            blockers.append("failed_control_peer")
+    if actual["risk"]["insolvent"]:
+        blockers.append("insolvent")
+    if actual["risk"]["liquidations"]:
+        blockers.append("liquidation")
+    if actual["risk"]["unknown_position_ms"]:
+        blockers.append("margin_evidence_gap")
     challenge = challenge_summary(data, books, originals)
     if challenge and challenge["difference_per_window_usdt"] is None:
         blockers.append("missing_challenge_group")
@@ -454,6 +595,7 @@ def _evaluate(data, read_points):
         "matured": matured,
         "skipped": dict(skipped),
         "paper_account": actual,
+        "control": control,
         "challenge": challenge,
         "hypothetical": {
             name: stats(list(rows.values()))
