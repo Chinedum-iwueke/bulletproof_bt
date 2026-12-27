@@ -1,7 +1,7 @@
 """VM1 paper-only qualification against immutable public listing evidence."""
 
-from decimal import Decimal
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from bt.exec.adapters.bybit.instrument_cache import InstrumentSpec
 
@@ -36,8 +36,8 @@ def instant(ms):
     return datetime.fromtimestamp(ms / 1000, UTC)
 
 
-def exam_key(environment):
-    """Fixed paper scenarios. The independent examiner supplies recorded responses."""
+def validate_environment(environment):
+    """Validate adapter precision, settlement, simulation costs and margin tiers."""
     raw = environment["listing"]
     spec = InstrumentSpec.from_listing(raw, raw["symbol"])
     lot = raw["lotSizeFilter"]
@@ -85,6 +85,12 @@ def exam_key(environment):
         != positive(raw["fundingInterval"]) / 60
     ):
         raise ValueError("unknown_costs")
+    return raw, lot, rates
+
+
+def exam_key(environment):
+    """Legacy paper scenarios for existing approvals and the research-first path."""
+    raw, lot, rates = validate_environment(environment)
     return {
         "linear_long_two_100_to_110_usdt": "20",
         "inverse_long_100usd_100_to_200_base": "0.5",

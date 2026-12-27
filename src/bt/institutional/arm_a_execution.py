@@ -1,17 +1,20 @@
 """One-agent prospective paper book. No network, broker, or order submission API."""
 
-from copy import deepcopy
 import hmac
 import json
 import sqlite3
-from contextlib import contextmanager, closing
+from contextlib import closing, contextmanager
+from copy import deepcopy
 from datetime import datetime
-from decimal import Decimal as D, ROUND_CEILING, ROUND_FLOOR, localcontext
+from decimal import ROUND_CEILING, ROUND_FLOOR, localcontext
+from decimal import Decimal as D
 
 from bt.exec.shadow import ProspectiveJournal
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
-from .arm_a_qualification import instant, positive, member, qualified_member
-from .arm_a_risk import experimental_admission, mac, verify_frame, PRODUCER
+
+from . import arm_a_competency as competency
+from .arm_a_qualification import instant, member, positive, qualified_member
+from .arm_a_risk import PRODUCER, experimental_admission, mac, verify_frame
 from .receipt import digest, verify_receipt
 
 VERSION = "arm-a-005/v1"
@@ -438,6 +441,11 @@ class PaperBook:
         )
         return stamp, view
 
+    def validation_expiry(self, exam, now):
+        return competency.verify(
+            self.terms, self.agent, self.mandate, self.env, exam, self.keys, now
+        )
+
     def preflight(self, frame, exam, now):
         """Produce VM1 evidence before any experimental decision call."""
         require(
@@ -456,12 +464,18 @@ class PaperBook:
             return int(units)
 
         rules, views = {}, {}
-        expiry = stamp = self.end
+        continuous = self.exp.get("competency_revision")
+        expiry = self.validation_expiry(exam, now) if continuous else self.end
+        stamp = self.end
         for key in self.terms_listings:
             observed, views[key] = self._validated_quote(data, now, key)
             stamp = min(stamp, observed)
             row = next(r for r in data["rows"] if r["listing_id"] == key)
-            env = qualified_member(self.env, exam, risk, row, now)
+            env = (
+                competency.active_spec(self.env, risk, row, expiry)
+                if continuous
+                else qualified_member(self.env, exam, risk, row, now)
+            )
             expiry = min(expiry, env["expires_ms"])
             listing = env["listing"]
             lot = listing["lotSizeFilter"]
@@ -521,13 +535,23 @@ class PaperBook:
                     stamp + self.terms["max_quote_age_ms"] + 1,
                 ),
             }
+            if continuous:
+                account["spec_validation"] = digest(exam["validation"])
             scope = digest([self.mandate, frame["receipt"]["receipt_digest"], account])
             return account | {
                 "qualification": mac(self.keys["risk"], "paper-exam/v1:" + scope)
             }
 
     def tick(
-        self, now, frame=None, *, connected, quota_ok, journal_ok, manual_stop=False
+        self,
+        now,
+        frame=None,
+        *,
+        connected,
+        quota_ok,
+        journal_ok,
+        manual_stop=False,
+        qualification=None,
     ):
         """Independent watchdog. Invoke on a timer even with no model or quotes."""
         with transaction(self.path) as db:
@@ -536,7 +560,25 @@ class PaperBook:
                 return None
             listing = s["listing"]
             env = member(self.env, listing.split(":")[-1])
-            request = digest([now, frame, connected, quota_ok, journal_ok, manual_stop])
+            rules_expired = now >= env["expires_ms"]
+            if self.exp and self.exp.get("competency_revision"):
+                try:
+                    self.validation_expiry(qualification, now)
+                    rules_expired = False
+                except (
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                    ArithmeticError,
+                    AttributeError,
+                    OverflowError,
+                    OSError,
+                ):
+                    rules_expired = True
+            inputs = [now, frame, connected, quota_ok, journal_ok, manual_stop]
+            if self.exp and self.exp.get("competency_revision"):
+                inputs.append(rules_expired)
+            request = digest(inputs)
             old = self._duplicate(db, request, request)
             if old:
                 return old
@@ -570,7 +612,7 @@ class PaperBook:
                         ("quota", quota_ok is not True),
                         ("journal", journal_ok is not True),
                         ("stale", not view),
-                        ("rules_expired", now >= env["expires_ms"]),
+                        ("rules_expired", rules_expired),
                     )
                     if failed
                 ),

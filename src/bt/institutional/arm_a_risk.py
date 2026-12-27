@@ -8,17 +8,19 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from decimal import Decimal as D, ROUND_CEILING, localcontext
+from decimal import ROUND_CEILING, localcontext
+from decimal import Decimal as D
 from uuid import UUID
 
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
 
-from .arm_a_qualification import number, positive, instant, member, qualified_member
-from .receipt import build_receipt, digest, verify_receipt, ProducerReceipt
+from . import arm_a_competency as competency
+from .arm_a_qualification import instant, member, number, positive, qualified_member
 from .realtime_risk import (
     realtime_risk_decision_receipt,
     require_realtime_risk_authorization,
 )
+from .receipt import ProducerReceipt, build_receipt, digest, verify_receipt
 from .risk import venue_rule_receipt
 
 PRODUCER = "bt.institutional.arm_a_risk.paper_risk_receipt"
@@ -152,8 +154,7 @@ def check_dependencies(deps, dossier, candidate, now):
             raise ValueError("future_admission")
 
 
-def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
-    env = qualified_member(ctx["environment"], ctx["exam"], policy, row, now)
+def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, env):
     account = ctx["account"]
     exp = terms.get("experiment")
     autonomous = exp and exp["cohort"] == "self_managed"
@@ -731,8 +732,23 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 for k in ("incidents", "orders")
             ):
                 raise ValueError("unknown_account")
+            if experimental and terms["experiment"].get("competency_revision"):
+                until = competency.verify(
+                    terms,
+                    contract["agent_id"],
+                    mandate,
+                    ctx["environment"],
+                    ctx["exam"],
+                    keys,
+                    now,
+                )
+                env = competency.active_spec(ctx["environment"], policy, row, until)
+            else:
+                env = qualified_member(
+                    ctx["environment"], ctx["exam"], policy, row, now
+                )
             reservation = evaluate(
-                intent, ctx, terms, policy, row, now, held, metrics, failures
+                intent, ctx, terms, policy, row, now, held, metrics, failures, env
             )
             deadline = min(
                 ctx["deadline_ms"],
@@ -740,7 +756,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 int(datetime.fromisoformat(terms["end"]).timestamp() * 1000),
                 quote["exchange_time"] + 15001,
                 quote["exchange_time"] + terms["max_quote_age_ms"] + 1,
-                member(ctx["environment"], symbol)["expires_ms"],
+                env["expires_ms"],
                 account["as_of"] + terms["max_quote_age_ms"] + 1,
             )
             checked = clock()
@@ -787,6 +803,13 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ),
             "environment": policy["environment"],
             "exam": policy["exam"],
+            **(
+                {"spec_validation": digest(ctx["exam"]["validation"])}
+                if reservation
+                and experimental
+                and terms["experiment"].get("competency_revision")
+                else {}
+            ),
             "rule_version": policy["rule_version"],
             "portfolio": portfolio,
             "leverage": 1,

@@ -13,6 +13,17 @@ from bt.institutional.arm_a_execution import PaperBook
 from bt.institutional.arm_a_risk import decision_intent, paper_risk_receipt
 
 
+def qualification(book, directory):
+    revision = (book.exp or {}).get("competency_revision")
+    if not revision:
+        return json.loads((directory / "exam.json").read_bytes())
+    cert = json.loads((directory / "competency" / (revision + ".json")).read_bytes())
+    return {
+        "competency": cert["competency"],
+        "validation": json.loads((directory / "spec-validation.json").read_bytes()),
+    }
+
+
 def monitor(book, directory, now):
     """Consume an atomic, local health snapshot. Missing inputs fail closed."""
     try:
@@ -31,9 +42,16 @@ def monitor(book, directory, now):
         frame = json.loads((directory / "frame.json").read_text())
     except (OSError, ValueError):
         frame = None
+    packet = None
+    if book.exp and book.exp.get("competency_revision"):
+        try:
+            packet = qualification(book, directory)
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
     return book.tick(
         now,
         frame,
+        qualification=packet,
         connected=health.get("connected"),
         quota_ok=health.get("quota_ok"),
         journal_ok=health.get("journal_ok"),
@@ -89,7 +107,7 @@ def main():
         if (path.parent / "STOP").exists():
             raise ValueError("Pilot stopped")
         frame = json.loads((path.parent / "frame.json").read_text())
-        exam = json.loads((path.parent / "exam.json").read_text())
+        exam = qualification(book, path.parent)
         print(json.dumps(book.preflight(frame, exam, millis())))
     elif args.action == "watch":
         while True:

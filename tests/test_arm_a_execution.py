@@ -1,15 +1,15 @@
 """Synthetic signed frames. No strategy history, exchange or model invocation."""
 
 from copy import deepcopy
-from uuid import uuid4
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
-
 from bt.institutional.arm_a_execution import PaperBook, candidate
-from bt.institutional.arm_a_risk import decision_intent, paper_risk_receipt, mac
+from bt.institutional.arm_a_risk import decision_intent, mac, paper_risk_receipt
 from bt.institutional.receipt import digest
-from tests.test_arm_a_risk import sample, KEYS, NOW, MS, KEY
+
+from tests.test_arm_a_risk import KEY, KEYS, MS, NOW, sample
 
 KEYSET = KEYS | {"execution": b"execution" * 6}
 OK = {"connected": True, "quota_ok": True, "journal_ok": True}
@@ -51,6 +51,7 @@ def fixture(
     preflight=None,
     target=10100,
     basket=False,
+    continuous=False,
 ):
     ctx, contract = sample()
     terms = contract["terms"]
@@ -119,6 +120,10 @@ def fixture(
         rows.append(other)
         resign(ctx["frame"], KEYS["feed"])
         ctx["account"]["symbol"] = "ETHUSDT"
+    if continuous:
+        from tests.arm_a_public_fixture import enroll
+
+        enroll(ctx, contract, keys)
     policy = candidate(
         terms, ctx["commit"], latency_ms=50, impact_bps=1, protection=protection
     )
@@ -139,6 +144,12 @@ def fixture(
     binding.update(intent_id=str(uuid4()), target_signed_cents=target, action="enter")
     if basket:
         binding["listing"] = ETH
+    if continuous:
+        from tests.arm_a_public_fixture import renew
+
+        ctx["exam"]["validation"] = renew(
+            ctx["environment"], digest(contract), NOW, keys
+        )
     frame = ctx["frame"]["receipt"]["receipt_digest"]
     grant = binding | {
         "proposal": contract,
@@ -350,8 +361,9 @@ if __name__ == "__main__":
 
 
 def test_watchdog_process_without_model(tmp_path):
-    from scripts.arm_a_execution import monitor
     import json
+
+    from scripts.arm_a_execution import monitor
 
     book, _, ctx, intent, risk, _ = fixture(tmp_path / "pool")
     book.submit(intent, risk, MS)
@@ -511,10 +523,11 @@ def test_control_liquidation_latches_with_deficit(tmp_path):
     assert closed["kind"] == "closed" and Decimal(closed["net"]) < -300
     ack(book)
     assert book.reconcile()["halt"] == "liquidation"
-    from bt.institutional.arm_a_comparison import account
-    from contextlib import closing
-    import sqlite3
     import json
+    import sqlite3
+    from contextlib import closing
+
+    from bt.institutional.arm_a_comparison import account
 
     with closing(sqlite3.connect(book.path)) as db:
         events = [
