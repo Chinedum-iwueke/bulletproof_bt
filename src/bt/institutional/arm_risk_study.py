@@ -1,0 +1,269 @@
+"""Immutable pre-trade research. No decision, order or portfolio capabilities."""
+
+from decimal import Decimal as D
+from decimal import localcontext
+from fractions import Fraction as F
+from math import ceil
+
+from .arm_a_competency import validate_snapshot
+from .arm_a_qualification import member, positive
+from .arm_a_risk import verify_frame
+from .arm_risk import BP, alternatives, drawdowns, require, size, stats, stress
+from .receipt import digest
+
+
+def evidence(a, data, at, feed_key):
+    require(type(at) is int and at < a["end_ms"], "expired")
+    env = data["environment"]
+    require(
+        digest(env) == a["environment"] and digest(data["history"]) == a["history"],
+        "unbound_inputs",
+    )
+    source = data["source"]
+    require(
+        digest(source) == a["source"]
+        and source["history"] == a["history"]
+        and source["unit"] == "net_bps"
+        and type(source["available_ms"]) is int
+        and (data["history"][-1][0] if data["history"] else 0)
+        <= source["available_ms"]
+        <= at
+        and type(source["horizon_seconds"]) is int
+        and source["horizon_seconds"] > 0
+        and isinstance(source["benchmark"], str)
+        and source["benchmark"].strip()
+        and len(source["artifact"]) == 64
+        and all(c in "0123456789abcdef" for c in source["artifact"]),
+        "unbound_source",
+    )
+    proof = validate_snapshot(
+        data["capture"], env, a["products"], digest(a), lambda: at, feed_key
+    )
+    frame = verify_frame(data["frame"], feed_key, a["commit"])
+    require(
+        0 <= at - frame["as_of"] <= a["age_ms"]
+        and all(v == "ok" for v in frame["inventory"].values()),
+        "stale_frame",
+    )
+    book = data["account"]
+    require(
+        set(book)
+        == {
+            "as_of",
+            "equity_cents",
+            "free_cents",
+            "held_cents",
+            "pending_cents",
+            "reserved_cents",
+            "isolated_cents",
+        }
+        and all(type(v) is int and v >= 0 for v in book.values())
+        and 0 <= at - book["as_of"] <= a["age_ms"]
+        and 0 < book["equity_cents"] <= a["budget_cents"]
+        and book["free_cents"] <= book["equity_cents"]
+        and (a["margin"] == "isolated") == bool(book["isolated_cents"]),
+        "account_mismatch",
+    )
+    require(
+        a["contract"] == "study"
+        or (
+            a["margin"] == "cross"
+            and a["venue_leverage"] == 1
+            and a["ceiling_bps"] <= 10000
+            and book["equity_cents"] == a["budget_cents"]
+            and not any(
+                book[k] for k in ("held_cents", "pending_cents", "reserved_cents")
+            )
+        ),
+        "study_only",
+    )
+    markets = {}
+    for symbol in a["products"]:
+        spec = member(env, symbol)
+        (row,) = [
+            r for r in frame["rows"] if r["listing_id"] == "bybit:linear:" + symbol
+        ]
+        q = row["quote"]
+        require(
+            row["revision"] == digest(spec["listing"])
+            and row["state"] == "fresh"
+            and row["stream"] == "subscribed"
+            and row["status"] == "Trading"
+            and spec["version"] == a["rule_version"]
+            and at - a["age_ms"]
+            <= q["exchange_time"]
+            <= q["receive_time"]
+            <= frame["as_of"],
+            "stale_listing",
+        )
+        view = q["view"]
+        mark = positive(view["markPrice"])
+        require(
+            all(
+                abs(positive(view[k]) - mark) * BP <= mark * a["divergence_bps"]
+                for k in ("bid", "ask", "indexPrice", "lastPrice")
+            )
+            and abs(D(view["fundingRate"])) <= positive(spec["funding_cap"]),
+            "dislocated_market",
+        )
+        markets[symbol] = view
+    h = stats(data["history"], at)
+    return {
+        "input_digest": digest(data),
+        "frame": data["frame"]["receipt"]["receipt_digest"],
+        "rules": digest(proof),
+        "rules_until": proof["body"]["expires_ms"],
+        "history": h,
+        "source": source,
+        "specifications": {s: member(env, s) for s in a["products"]},
+        "alternatives": alternatives(a, h),
+        "account": book,
+        "prices": markets,
+        "qualification": digest(
+            [a["contract"], a["margin"], a["venue_leverage"], a["environment"], proof]
+        ),
+    }
+
+
+def calculate(a, data, at, key, choice):
+    with localcontext() as ctx:
+        ctx.prec = 60
+        report = evidence(a, data, at, key)
+        choices = report["alternatives"]
+        if not choices or choice["method"] == "abstain":
+            return report | {
+                "status": "abstain",
+                "reasons": [
+                    "insufficient_evidence" if not choices else "architect_abstained"
+                ],
+            }
+        cap = choice["allocation_bps"]
+        loss = choice["stressed_loss_bps"]
+        require(
+            type(cap) is int
+            and type(loss) is int
+            and 0 < cap <= choices[choice["method"]]
+            and 0 < loss <= 10000
+            and loss * a["budget_cents"] <= a["loss_cents"] * 10000,
+            "outside_authority",
+        )
+        book = data["account"]
+        bound = a | {
+            "ceiling_bps": cap,
+            "loss_cents": book["equity_cents"] * loss // 10000,
+        }
+        cases = {}
+        reasons = set()
+        for symbol, view in report["prices"].items():
+            spec = member(data["environment"], symbol)
+            for side, touch in (("buy", "ask"), ("sell", "bid")):
+                request = D(book["equity_cents"]) * cap / BP
+                qty = request / (
+                    100 * max(positive(view["markPrice"]), positive(view[touch]))
+                )
+                permitted = size(bound, spec, book, view, qty, side)
+                full = stress(bound, spec, book, request)
+                cases[symbol + ":" + side] = {
+                    "requested_cents": str(request),
+                    "sizing": permitted,
+                    "stress": full,
+                }
+                reasons.update(full["vetoes"])
+                if not D(permitted["permitted"]):
+                    reasons.add("zero_lots")
+        paths = drawdowns(data["history"], cap)
+        if (
+            paths["ruined"]
+            or paths["drawdown_bps"] * a["budget_cents"] > 10000 * a["total_cents"]
+        ):
+            reasons.add("historical_drawdown")
+        return report | {
+            "cases": cases,
+            "paths": paths,
+            "status": "rejected" if reasons else "proposed",
+            "reasons": sorted(reasons),
+        }
+
+
+def independent_checks(a, data, choice, report):
+    """Re-derive tail, payoff, sizing bounds and margin in exact rational units.
+    Executed by the reviewer in addition to full deterministic replay.
+    """
+    values = [v for _, v, _ in data["history"]]
+    k = ceil(len(values) / 20)
+    tail = max(0, ceil(F(-sum(sorted(values)[:k]), k)))
+    losses = [-v for v in values if v < 0]
+    gains = [v for v in values if v > 0]
+    h = report["history"]
+    require(
+        tail == h["expected_shortfall_bps"]
+        and len(gains) * 10000 // len(values) == h["win_bps"]
+        and sum(gains) // len(gains) == h["mean_win_bps"]
+        and ceil(F(sum(losses), len(losses))) == h["mean_loss_bps"],
+        "history_disagreement",
+    )
+    var = F(
+        len(values) * sum(v * v for v in values) - sum(values) ** 2,
+        len(values) * (len(values) - 1),
+    )
+    vol = h["volatility_bps"]
+    require((vol - 1) ** 2 < var <= vol**2, "volatility_disagreement")
+    fixed = min(
+        a["ceiling_bps"],
+        10000 * a["gross_cents"] // a["budget_cents"],
+        (100000000 * a["loss_cents"])
+        // (a["budget_cents"] * max(tail, a["gap_bps"] + a["slippage_bps"])),
+    )
+    require(
+        report["alternatives"]
+        == {
+            "fixed_fractional_bps": fixed,
+            "volatility_target_bps": min(fixed, a["vol_target_bps"] * 10000 // vol),
+        },
+        "sizing_disagreement",
+    )
+    verified = {}
+    book = data["account"]
+    pool = book["isolated_cents"] or book["equity_cents"]
+    other = book["pending_cents"] + book["reserved_cents"]
+    requested = F(book["equity_cents"] * choice["allocation_bps"], 10000)
+    for name, case in report["cases"].items():
+        symbol, side = name.split(":")
+        spec = member(data["environment"], symbol)
+        row = case["sizing"]
+        q = F(row["permitted"])
+        lot = spec["listing"]["lotSizeFilter"]
+        depth = F(report["prices"][symbol]["ask_size" if side == "buy" else "bid_size"])
+        require(
+            q % F(lot["qtyStep"]) == 0
+            and q <= depth
+            and q * 100 * max(F(row["mark"]), F(row["touch"])) <= requested,
+            "quantity_disagreement",
+        )
+        gross = requested + other + book["held_cents"]
+        periods = (
+            ceil(F(a["hold_seconds"], 3600) / F(spec["funding_interval_hours"])) + 1
+        )
+        cost = 2 * F(spec["fee_rate"]) + 3 * F(spec["funding_cap"]) * periods
+        move = F(2 * (a["gap_bps"] + a["slippage_bps"]), 10000)
+        maintenance = max(F(t["maintenance_margin_rate"]) for t in spec["tiers"])
+        loss = ceil(gross * (cost + move) + F(pool, 200))
+        headroom = pool - loss - ceil(gross * (1 + move) * maintenance)
+        initial = ceil(gross / a["venue_leverage"])
+        outage = case["stress"]["matrix"]["outage"]
+        require(
+            (initial, loss, headroom)
+            == (
+                case["stress"]["initial_margin_cents"],
+                outage["loss_cents"],
+                outage["headroom_cents"],
+            ),
+            "margin_disagreement",
+        )
+        verified[name] = [initial, loss, headroom]
+    return {
+        "tail_bps": tail,
+        "outage": verified,
+        "volatility_bps": vol,
+        "fixed_bps": fixed,
+    }

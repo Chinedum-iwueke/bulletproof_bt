@@ -13,6 +13,7 @@ from bt.exec.shadow import ProspectiveJournal
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
 
 from . import arm_a_competency as competency
+from . import arm_risk as managed_risk
 from .arm_a_qualification import instant, member, positive, qualified_member
 from .arm_a_risk import PRODUCER, experimental_admission, mac, verify_frame
 from .receipt import digest, verify_receipt
@@ -370,7 +371,11 @@ class PaperBook:
                     "open episode",
                 )
             accepted = risk["status"] == "reserved"
-            signed = positive(intent.quantity) * (1 if intent.side == "buy" else -1)
+            signed = (
+                positive(intent.quantity) * (1 if intent.side == "buy" else -1)
+                if accepted
+                else D(0)
+            )
             if accepted:
                 require(
                     intent.side in ("buy", "sell")
@@ -667,6 +672,10 @@ class PaperBook:
                     maintenance = notional * max(
                         positive(t["maintenance_margin_rate"]) for t in env["tiers"]
                     )
+                    if managed_risk.managed(self.terms) and managed_risk.breached(
+                        self.terms, env, equity, max(D(0), D(s["peak"]) - pnl), notional
+                    ):
+                        reason = reason or "margin"
                     if equity <= maintenance:
                         reason = "liquidation"
                     elif (
@@ -711,6 +720,14 @@ class PaperBook:
                             * positive(self.exp["policy"]["allocation_bps"])
                             / 10000,
                         )
+                    if managed_risk.managed(self.terms) and managed_risk.breached(
+                        self.terms,
+                        env,
+                        equity,
+                        max(D(0), D(s["peak"]) + self.endowment - equity),
+                        gross,
+                    ):
+                        reason = reason or "margin"
                     deviation = max(
                         abs(mark - positive(view[k]))
                         for k in ("indexPrice", "lastPrice", "ask", "bid")

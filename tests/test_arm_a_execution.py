@@ -52,6 +52,7 @@ def fixture(
     target=10100,
     basket=False,
     continuous=False,
+    allocation=None,
 ):
     ctx, contract = sample()
     terms = contract["terms"]
@@ -77,6 +78,10 @@ def fixture(
                 allocation_bps=100,
                 stressed_loss_bps=100,
             )
+            if allocation:
+                terms["experiment"]["policy"].update(
+                    registry="d" * 64, allocation_bps=allocation, stressed_loss_bps=600
+                )
         if cohort == "self_managed":
             contract["registration"]["slot"] = 5
             contract["interpretation"] = contract["interpretation"].replace(
@@ -162,7 +167,7 @@ def fixture(
         )
         del ctx["portfolio"], ctx["dependencies"]
         dossier = None
-    intent = decision_intent(binding, ctx)
+    intent = decision_intent(grant, ctx)
 
     def reopen():
         return PaperBook(

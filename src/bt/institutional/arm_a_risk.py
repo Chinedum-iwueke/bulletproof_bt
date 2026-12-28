@@ -15,6 +15,7 @@ from uuid import UUID
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
 
 from . import arm_a_competency as competency
+from . import arm_risk as managed_risk
 from .arm_a_qualification import instant, member, number, positive, qualified_member
 from .realtime_risk import (
     realtime_risk_decision_receipt,
@@ -444,7 +445,7 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
     }
 
 
-def decision_intent(binding, context):
+def decision_intent(binding, context, *, terms=None, sizing=None):
     """Use the executable side of the decision frame and round toward zero."""
     account = context["account"]
     row = next(
@@ -471,6 +472,33 @@ def decision_intent(binding, context):
     price = positive(view["ask" if side == "buy" else "bid"])
     desired = (target / price // step) * step
     delta = desired - held
+    terms = terms or binding.get("proposal", {}).get("terms", {})
+    managed = managed_risk.managed(terms)
+    if managed and delta and (delta > 0) != (side == "buy"):
+        raise ValueError("unrepresentable_target")
+    if managed and abs(target) > abs(held * price):
+        env = member(context["environment"], account["symbol"])
+        result = managed_risk.evaluate_increment(
+            terms, env, account, view, abs(delta), side
+        )
+        if sizing is not None:
+            sizing.update(
+                {
+                    k: result[k]
+                    for k in (
+                        "requested",
+                        "permitted",
+                        "binding",
+                        "effective_bps",
+                        "distance_bps",
+                        "worst_headroom_cents",
+                        "worst_loss_cents",
+                    )
+                }
+            )
+        return Intent(
+            binding["intent_id"], side, result["permitted"], str(price), False
+        )
     if not delta or (delta > 0) != (side == "buy") or (target and not desired):
         raise ValueError("unrepresentable_target")
     return Intent(
@@ -492,6 +520,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
     contract = approval["proposal"]
     mandate = digest(contract)
     experimental = None
+    sizing = {}
     if contract["terms"].get("experiment"):
         if "dependencies" in ctx or "portfolio" in ctx:
             raise ValueError("mixed_admission")
@@ -527,7 +556,9 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ctx[k] != binding[k] for k in ("parent", "episode", "deadline_ms")
         ):
             raise ValueError("decision_mismatch")
-        if intent != decision_intent(binding, ctx):
+        if intent != decision_intent(
+            binding, ctx, terms=contract["terms"], sizing=sizing
+        ):
             raise ValueError("target_mismatch")
     if (
         not hmac.compare_digest(
@@ -747,6 +778,20 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 env = qualified_member(
                     ctx["environment"], ctx["exam"], policy, row, now
                 )
+            if sizing:
+                if not number(intent.quantity):
+                    raise ValueError("no_permitted_lot")
+                # Recompute after applying reconciled loss floors inside the reservation lock.
+                late = managed_risk.evaluate_increment(
+                    terms,
+                    env,
+                    account,
+                    quote["view"],
+                    number(intent.quantity),
+                    intent.side,
+                )
+                if number(late["permitted"]) != number(intent.quantity):
+                    raise ValueError("risk_changed")
             reservation = evaluate(
                 intent, ctx, terms, policy, row, now, held, metrics, failures, env
             )
@@ -782,6 +827,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             reservation = None
         result = {
             **({"experiment": mandate} if experimental else {}),
+            **({"sizing": sizing} if sizing else {}),
             "schema": "arm-a-003/v1",
             "order_digest": digest(vars(intent)),
             "mode": "paper",
@@ -850,7 +896,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
 
 
 VETO_CODES = set(
-    """qualification_mismatch qualification_expired unknown_margin_tier
+    """no_permitted_lot risk_changed qualification_mismatch qualification_expired unknown_margin_tier
 unsupported_environment candidate_missing invalid_dependency admission_mismatch future_admission
 unreconciled_or_unavailable stale_account intent_expired invalid_intent leverage_forbidden
 invalid_account invalid_book expired_mandate unsupported_mandate incomplete_coverage
