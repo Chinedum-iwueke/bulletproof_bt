@@ -121,14 +121,24 @@ def verify_certificate(cert, agent, terms, now, key):
 def capture(feed, symbols, clock, key):
     """The shared VPS1 collector needs no agent identity or trading terms."""
     started = clock()
-    rows = {}
-    for symbol in symbols:
-        rows[symbol] = {}
+    from concurrent.futures import ThreadPoolExecutor
+
+    def fetch(symbol):
+        row = {}
         for endpoint in ("instruments-info", "risk-limit"):
             reply = feed.get(
                 "/v5/market/" + endpoint, {"category": "linear", "symbol": symbol}
             )
-            rows[symbol][endpoint] = [clock(), reply]
+            row[endpoint] = [clock(), reply]
+        return symbol, row
+
+    if len(symbols) > 100 or len(set(symbols)) != len(symbols):
+        raise ValueError("invalid subscription")
+    if len(symbols) > 8:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows = dict(pool.map(fetch, symbols))
+    else:
+        rows = dict(map(fetch, symbols))
     body = {"started": started, "rows": rows}
     return {"body": body, "signature": signature(key, "arm-a-public-capture/v1", body)}
 
