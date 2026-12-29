@@ -1,16 +1,16 @@
 """One public collector. Write signed frames to stdout for the authorized publisher."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from copy import deepcopy
 import json
-from pathlib import Path
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from pathlib import Path
 
 import websocket
 
-from bt.institutional.arm_a import Coverage, CATEGORIES, coverage_receipt
+from bt.institutional.arm_a import CATEGORIES, Coverage, coverage_receipt
 from bt.institutional.arm_a_transport import vps1
 
 
@@ -48,7 +48,10 @@ def merge(snapshot, current, keys):
     return reset
 
 
-def run(client, secret, commit, symbols, publish, *, once=False):
+def run(client, secret, commit, symbols, publish, *, once=False, dynamic=False):
+    if dynamic and symbols:
+        raise ValueError("Do not replace a pinned book subscription")
+    rotation = 0
     coverage = Coverage()
     ws = None
     scan = broad = emit = retry = heartbeat = 0
@@ -66,6 +69,14 @@ def run(client, secret, commit, symbols, publish, *, once=False):
                     scan = now + 60
             if pending is not None and (pending.done() or once):
                 snapshot = pending.result()
+                if (
+                    dynamic
+                    and now >= rotation
+                    and snapshot.discovery
+                    and snapshot.health["linear"] == "ok"
+                ):
+                    keys = set(snapshot.discovery["monitored"])
+                    rotation = now + 60
                 if merge(snapshot, coverage, keys) and ws:
                     ws.close()
                     ws = None
@@ -155,6 +166,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key-file", type=Path, required=True)
     parser.add_argument("--watch", nargs="*", default=[])
+    parser.add_argument("--dynamic", action="store_true")
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
     if len(args.watch) > 100 or (args.once and args.watch):
@@ -183,4 +195,5 @@ if __name__ == "__main__":
             args.watch,
             lambda frame: print(json.dumps(frame, separators=(",", ":")), flush=True),
             once=args.once,
+            dynamic=args.dynamic,
         )

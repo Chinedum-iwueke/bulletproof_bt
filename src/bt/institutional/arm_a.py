@@ -46,6 +46,7 @@ class Coverage:
         self.rows = {}
         self.health = dict.fromkeys(CATEGORIES, "never_scanned")
         self.last_scan = {}
+        self.discovery = None
         self.watch = set()
         self.cooldown = 0
 
@@ -211,13 +212,17 @@ class Coverage:
         try:
             reply, stamp = self._get(client, "tickers", {"category": category})
             by_symbol = {q["symbol"]: q for q in reply["list"]}
-            if len(by_symbol) != len(reply["list"]):
+            if reply.get("nextPageCursor") or len(by_symbol) != len(reply["list"]):
                 raise ValueError("duplicates")
         except (KeyError, TypeError, ValueError, RuntimeError, AttributeError) as exc:
             self.health[category] = (
                 str(exc) if isinstance(exc, RuntimeError) else "ticker_failure"
             )
             return
+        if category == "linear":
+            from .arm_a_discovery import rank
+
+            self.discovery = rank(self.rows, by_symbol, stamp)
         for key, row in self.rows.items():
             if (
                 row["category"] != category
@@ -345,7 +350,18 @@ class Coverage:
         for group in groups.values():
             group["reasons"] = dict(group["reasons"])
         return dict(
-            schema="arm-a-002/v1", as_of=now, inventory=health, groups=groups, rows=rows
+            schema="arm-a-002/v1",
+            as_of=now,
+            inventory=health,
+            groups=groups,
+            rows=rows,
+            **(
+                {"discovery": self.discovery}
+                if self.discovery
+                and health["linear"] == "ok"
+                and 0 <= now - self.discovery["stamp"] <= MAX_AGE
+                else {}
+            ),
         )
 
 

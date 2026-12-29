@@ -167,7 +167,8 @@ class PaperBook:
             require(
                 self.exp
                 and self.exp.get("timing")
-                and 1 < len(self.symbols) <= 8
+                and 1 < len(self.symbols) <= 100
+                and (len(self.symbols) <= 8 or self.exp.get("competency_revision"))
                 and set(environment["members"]) == set(self.symbols),
                 "unsupported basket",
             )
@@ -486,9 +487,16 @@ class PaperBook:
         expiry = self.validation_expiry(exam, now) if continuous else self.end
         stamp = self.end
         for key in self.terms_listings:
-            observed, views[key] = self._validated_quote(data, now, key)
-            stamp = min(stamp, observed)
             row = next(r for r in data["rows"] if r["listing_id"] == key)
+            if len(self.symbols) <= 8 or (
+                row["state"] == "fresh"
+                and row["stream"] == "subscribed"
+                and 0
+                <= now - row["quote"]["exchange_time"]
+                <= self.terms["max_quote_age_ms"]
+            ):
+                observed, views[key] = self._validated_quote(data, now, key)
+                stamp = min(stamp, observed)
             env = (
                 competency.active_spec(self.env, risk, row, expiry)
                 if continuous
@@ -536,7 +544,11 @@ class PaperBook:
                 )
             qty = D(state["quantity"])
             active = state["listing"] if qty else self.listing
-            mark = positive(views[active]["markPrice"])
+            require(
+                active in views if qty else len(views) >= min(10, len(self.symbols)),
+                "insufficient fresh coverage",
+            )
+            mark = positive(views[active]["markPrice"]) if qty else D(0)
             equity = self.endowment + D(state["net"]) + qty * (mark - D(state["entry"]))
             require(equity > 0, "insolvent")
             position = int(qty * mark * 100)
