@@ -26,7 +26,11 @@ class PublicFeed:
             return ssl.create_default_context().wrap_socket(raw, server_hostname=host)
 
     def get(self, path, params):
-        if path not in ("/v5/market/instruments-info", "/v5/market/tickers"):
+        if path not in (
+            "/v5/market/instruments-info",
+            "/v5/market/tickers",
+            "/v5/market/risk-limit",
+        ):
             raise ValueError("Public market endpoints only")
         host = "api.bybit.com"
         with self._socket(host) as sock:

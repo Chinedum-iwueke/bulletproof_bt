@@ -7,18 +7,21 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime
-from decimal import Decimal as D, ROUND_CEILING, localcontext
+from datetime import datetime, timedelta
+from decimal import ROUND_CEILING, localcontext
+from decimal import Decimal as D
 from uuid import UUID
 
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
 
-from .arm_a_qualification import number, positive, instant, qualify
-from .receipt import build_receipt, digest, verify_receipt, ProducerReceipt
+from . import arm_a_competency as competency
+from . import arm_risk as managed_risk
+from .arm_a_qualification import instant, member, number, positive, qualified_member
 from .realtime_risk import (
     realtime_risk_decision_receipt,
     require_realtime_risk_authorization,
 )
+from .receipt import ProducerReceipt, build_receipt, digest, verify_receipt
 from .risk import venue_rule_receipt
 
 PRODUCER = "bt.institutional.arm_a_risk.paper_risk_receipt"
@@ -46,6 +49,65 @@ def mac(key, value):
     if len(key) < 32:
         raise ValueError("missing_key")
     return hmac.digest(key, value.encode(), "sha256").hex()
+
+
+def isolated_endowment(contract):
+    terms = contract["terms"]
+    reg = contract["registration"]
+    exp = terms["experiment"]
+    control = exp["cohort"] == "self_managed"
+    if (reg["slot"] == 5) != control:
+        return False
+    if not control:
+        return True
+    policy = terms["paper_risk"]
+    return (
+        not exp.get("policy")
+        and not exp.get("challenge")
+        and policy["leverage"] == 1
+        and datetime.fromisoformat(terms["end"])
+        - datetime.fromisoformat(terms["start"])
+        == timedelta(seconds=terms["max_hold_seconds"])
+        and {
+            policy[k]
+            for k in ("gross_cents", "net_cents", "cluster_cents", "loss_cents")
+        }
+        | {
+            terms[k]
+            for k in (
+                "max_exposure_usdt_cents",
+                "daily_drawdown_usdt_cents",
+                "total_drawdown_usdt_cents",
+            )
+        }
+        == {reg["virtual_usdt_cents"]}
+    )
+
+
+def experimental_admission(contract, token, keys, commit):
+    terms = contract["terms"]
+    exp = terms.get("experiment")
+    key = keys.get("experiment")
+    if (
+        not exp
+        or exp["version"] != "arm-a-experiment/v1"
+        or not key
+        or any(key == v for k, v in keys.items() if k != "experiment")
+        or not isinstance(token, str)
+        or not hmac.compare_digest(
+            mac(key, "arm-a-experiment/v1:" + digest(contract)), token
+        )
+        or exp["source_commit"] != commit
+        or terms["model"] != "codex"
+        or exp["protection"] != "reduce_at_touch"
+        or contract["mode"] != "paper_only"
+        or terms["paper_risk"]["max_orders"] != 1
+        or exp["cohort"] not in ("generalist", "architect", "self_managed")
+        or (exp["cohort"] == "architect") != bool(exp.get("policy"))
+        or not isolated_endowment(contract)
+    ):
+        raise ValueError("invalid_experiment")
+    return digest(["arm-a-experiment/v1", token])
 
 
 def verify_frame(frame, key, commit):
@@ -93,14 +155,13 @@ def check_dependencies(deps, dossier, candidate, now):
             raise ValueError("future_admission")
 
 
-def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
-    env = ctx["environment"]
-    if env["version"] != policy["rule_version"]:
-        raise ValueError("qualification_mismatch")
-    qualify(env, ctx["exam"], policy, row, now)
+def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, env):
     account = ctx["account"]
-    deps = ctx["dependencies"]
-    check_dependencies(deps, ctx["portfolio"], policy["candidate"], now)
+    exp = terms.get("experiment")
+    autonomous = exp and exp["cohort"] == "self_managed"
+    if not exp:
+        deps = ctx["dependencies"]
+        check_dependencies(deps, ctx["portfolio"], policy["candidate"], now)
     symbol = row["symbol"]
     if (
         account["portfolio"] != policy["portfolio"]
@@ -205,6 +266,9 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
         positive(terms["max_hold_seconds"])
         / (positive(env["funding_interval_hours"]) * 3600)
     ).to_integral_value(rounding=ROUND_CEILING) + 1
+    if autonomous:
+        # Only current margin, entry/exit fees and the next funding charge.
+        periods = 1
     costs = gross * (positive(env["fee_rate"]) * 2 + funding * periods)
     loss = gross * adverse + costs
     tiers = env["tiers"]
@@ -215,6 +279,10 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
         * max(positive(t["maintenance_margin_rate"]) for t in tiers)
     )
     headroom = balance - loss - maintenance
+    if exp and exp.get("policy"):
+        max_gross = min(
+            max_gross, balance * positive(exp["policy"]["allocation_bps"]) / 10000
+        )
     metrics.update(
         requested=str(notional),
         gross=str(gross),
@@ -248,8 +316,40 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
                 "aggregate_tier_unknown",
             ),
         ]:
+            if autonomous and reason in {
+                "daily_stop",
+                "rolling_stop",
+                "loss_budget",
+                "liquidation_buffer",
+            }:
+                continue
             if condition:
                 failures.append(reason)
+    if exp:
+        if qty % positive(lot["qtyStep"]) or price % tick:
+            failures.append("venue_increment")
+        if other or pending or pending_exit or reserved or account["orders"]:
+            failures.append("nonisolated_book")
+        if not intent.reduce_only:
+            if account["incidents"]:
+                failures.append("critical_incident")
+            if (
+                exp.get("policy")
+                and loss
+                > balance * positive(exp["policy"]["stressed_loss_bps"]) / 10000
+            ):
+                failures.append("architect_loss_limit")
+        # Domain-specific evidence only. Never mint a RISK or PORT receipt here.
+        metrics["venue_receipt"] = digest(["paper-venue/v1", env, row, vars(intent)])
+        metrics["risk_receipt"] = digest(
+            ["paper-check/v1", policy, account, metrics, failures]
+        )
+        return dict(
+            symbol=symbol,
+            quantity=str(qty),
+            exit=intent.reduce_only,
+            notional=str(notional),
+        )
     dataset = ctx["frame"]["receipt"]["dataset_digest"]
     venue = venue_rule_receipt(
         stress_receipt=ProducerReceipt(**deps["RISK-001"]),
@@ -345,6 +445,77 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures):
     }
 
 
+def decision_intent(binding, context, *, terms=None, sizing=None, agent=None):
+    """Use the executable side of the decision frame and round toward zero."""
+    account = context["account"]
+    row = next(
+        r
+        for r in context["frame"]["receipt"]["result"]["rows"]
+        if r["listing_id"] == "bybit:linear:" + account["symbol"]
+    )
+    view = row["quote"]["view"]
+    held = number(account["quantity"])
+    target = number(binding["target_signed_cents"]) / 100
+    step = positive(
+        member(context["environment"], account["symbol"])["listing"]["lotSizeFilter"][
+            "qtyStep"
+        ]
+    )
+    action = binding["action"]
+    if not {
+        "enter": target and not held,
+        "exit": held and not target,
+        "resize": target * held > 0,
+    }.get(action):
+        raise ValueError("position_mismatch")
+    side = "buy" if target > held * positive(view["ask"]) else "sell"
+    price = positive(view["ask" if side == "buy" else "bid"])
+    desired = (target / price // step) * step
+    delta = desired - held
+    terms = terms or binding.get("proposal", {}).get("terms", {})
+    managed = managed_risk.managed(terms)
+    if managed and delta and (delta > 0) != (side == "buy"):
+        raise ValueError("unrepresentable_target")
+    if managed and abs(target) > abs(held * price):
+        env = member(context["environment"], account["symbol"])
+        result = managed_risk.evaluate_increment(
+            terms,
+            env,
+            account,
+            view,
+            abs(delta),
+            side,
+            agent or binding.get("proposal", {}).get("agent_id"),
+        )
+        if sizing is not None:
+            sizing.update(
+                {
+                    k: result[k]
+                    for k in (
+                        "requested",
+                        "permitted",
+                        "binding",
+                        "effective_bps",
+                        "distance_bps",
+                        "worst_headroom_cents",
+                        "worst_loss_cents",
+                    )
+                }
+            )
+        return Intent(
+            binding["intent_id"], side, result["permitted"], str(price), False
+        )
+    if not delta or (delta > 0) != (side == "buy") or (target and not desired):
+        raise ValueError("unrepresentable_target")
+    return Intent(
+        binding["intent_id"],
+        side,
+        str(abs(delta)),
+        str(price),
+        abs(desired) < abs(held),
+    )
+
+
 def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, clock):
     """Trusted VM1 caller supplies all context except the five proposed order fields.
 
@@ -354,9 +525,54 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
     ctx = context
     contract = approval["proposal"]
     mandate = digest(contract)
+    experimental = None
+    sizing = {}
+    if contract["terms"].get("experiment"):
+        if "dependencies" in ctx or "portfolio" in ctx:
+            raise ValueError("mixed_admission")
+        experimental = experimental_admission(
+            contract, approval.get("admission"), keys, ctx["commit"]
+        )
+    elif "admission" in approval:
+        raise ValueError("mixed_admission")
+    authority = mandate + ctx["frame"]["receipt"]["receipt_digest"]
+    if contract["terms"]["model"] == "codex":
+        binding = {
+            k: approval[k]
+            for k in (
+                "parent",
+                "intent_id",
+                "episode",
+                "deadline_ms",
+                "target_signed_cents",
+                "action",
+            )
+        }
+        if len(contract["terms"]["bybit_linear_perpetual"]) > 1:
+            symbol = ctx["account"]["symbol"]
+            if (
+                not experimental
+                or symbol not in contract["terms"]["bybit_linear_perpetual"]
+                or approval.get("listing") != "bybit:linear:" + symbol
+            ):
+                raise ValueError("decision_mismatch")
+            binding["listing"] = approval["listing"]
+        authority += digest(binding)
+        if intent.intent_id != binding["intent_id"] or any(
+            ctx[k] != binding[k] for k in ("parent", "episode", "deadline_ms")
+        ):
+            raise ValueError("decision_mismatch")
+        if intent != decision_intent(
+            binding,
+            ctx,
+            terms=contract["terms"],
+            sizing=sizing,
+            agent=contract["agent_id"],
+        ):
+            raise ValueError("target_mismatch")
     if (
         not hmac.compare_digest(
-            mac(keys["authority"], mandate + ctx["frame"]["receipt"]["receipt_digest"]),
+            mac(keys["authority"], authority),
             approval["signature"],
         )
         or contract["mode"] != "paper_only"
@@ -380,6 +596,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         db.execute("""CREATE TABLE IF NOT EXISTS paper_risk(
           intent TEXT PRIMARY KEY, scope TEXT NOT NULL, portfolio TEXT NOT NULL,
           version INTEGER, account TEXT, pool TEXT, reservation TEXT, envelope TEXT NOT NULL)""")
+        db.execute("""CREATE TABLE IF NOT EXISTS paper_reconciled(
+            intent TEXT PRIMARY KEY, event TEXT UNIQUE NOT NULL)""")
         db.execute("BEGIN IMMEDIATE")
         old = db.execute(
             "SELECT scope,envelope FROM paper_risk WHERE intent=?", (intent_id,)
@@ -394,6 +612,89 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         held = []
         reservation = None
         account = ctx["account"]
+        if terms["model"] == "codex":
+            if not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiment'"
+            ).fetchone():
+                raise ValueError("candidate_not_registered")
+            row = db.execute(
+                "SELECT registration FROM experiment WHERE portfolio=?", (portfolio,)
+            ).fetchone()
+            if not row:
+                raise ValueError("candidate_not_registered")
+            registration = json.loads(row[0])
+            if (
+                registration["mandate"] != mandate
+                or registration["dossier"]
+                != (experimental or ctx["portfolio"]["dossier_digest"])
+                or registration["policy"]["source_commit"] != ctx["commit"]
+                or digest(registration["policy"]) != policy["candidate"]
+            ):
+                raise ValueError("candidate_binding_mismatch")
+            previous = db.execute(
+                "SELECT payload FROM paper_events WHERE portfolio=? ORDER BY seq DESC LIMIT 1",
+                (portfolio,),
+            ).fetchone()
+            state = json.loads(previous[0]) if previous else None
+            if experimental:
+                if (
+                    state
+                    and (number(state["quantity"]) or number(state["remaining"]))
+                    and state["listing"] != "bybit:linear:" + account["symbol"]
+                ):
+                    raise ValueError("account_mismatch")
+                # No external deposit or optimistic valuation can replenish losses.
+                cash = positive(contract["registration"]["virtual_usdt_cents"]) / 100
+                if state:
+                    cash += number(state["net"])
+                    if number(state["quantity"]):
+                        view = next(
+                            r["quote"]["view"]
+                            for r in frame["rows"]
+                            if r["symbol"] == account["symbol"]
+                            and r["product"] == "linear_usdt_perpetual"
+                        )
+                        cash += number(state["quantity"]) * (
+                            positive(view["markPrice"]) - number(state["entry"])
+                        )
+                if state and terms["experiment"]["cohort"] != "self_managed":
+                    # Bound both reported loss figures from below by ledger drawdown.
+                    pnl = (
+                        cash
+                        - positive(contract["registration"]["virtual_usdt_cents"]) / 100
+                    )
+                    loss = max(D(0), number(state["peak"]) - pnl)
+                    account = dict(
+                        account,
+                        daily_loss=str(max(loss, number(account["daily_loss"]))),
+                        rolling_drawdown=str(
+                            max(loss, number(account["rolling_drawdown"]))
+                        ),
+                    )
+                    ctx = dict(ctx, account=account)
+                if number(account["equity"]) > cash:
+                    raise ValueError("virtual_top_up")
+            if state and (
+                state["halt"]
+                or not db.execute(
+                    "SELECT 1 FROM paper_baselines WHERE event=?", (state["event_id"],)
+                ).fetchone()
+                or account["as_of"] < state["observed_ms"]
+                or account["version"] != state["sequence"] + 1
+                or (number(state["quantity"]) and state["episode"] != ctx["episode"])
+            ):
+                raise ValueError("unreconciled_book")
+            if (
+                number(account["quantity"])
+                != number(state["quantity"] if state else "0")
+                or (not state and account["version"] != 1)
+                or account["orders"] != 0
+                or db.execute(
+                    "SELECT 1 FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL AND intent NOT IN (SELECT intent FROM paper_reconciled)",
+                    (portfolio,),
+                ).fetchone()
+            ):
+                raise ValueError("account_mismatch")
         pool = digest(
             {
                 k: policy[k]
@@ -411,7 +712,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             }
         )
         for ver, identity, bound, raw in db.execute(
-            "SELECT version,account,pool,reservation FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL",
+            "SELECT version,account,pool,reservation FROM paper_risk WHERE portfolio=? AND reservation IS NOT NULL AND intent NOT IN (SELECT intent FROM paper_reconciled)",
             (portfolio,),
         ):
             if (
@@ -424,7 +725,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         deadline = now
         try:
             if (
-                number(account["equity"])
+                not experimental
+                and number(account["equity"])
                 > positive(contract["registration"]["virtual_usdt_cents"]) / 100
             ):
                 raise ValueError("invalid_account")
@@ -436,11 +738,14 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ):
                 raise ValueError("expired_mandate")
             if (
-                len(terms["bybit_linear_perpetual"]) != 1
-                or "snapshot" not in terms["tools"]
-            ):
+                not experimental and len(terms["bybit_linear_perpetual"]) != 1
+            ) or "snapshot" not in terms["tools"]:
                 raise ValueError("unsupported_mandate")
-            symbol = terms["bybit_linear_perpetual"][0]
+            symbol = (
+                account["symbol"]
+                if experimental and len(terms["bybit_linear_perpetual"]) > 1
+                else terms["bybit_linear_perpetual"][0]
+            )
             rows = [
                 r for r in frame["rows"] if r["listing_id"] == "bybit:linear:" + symbol
             ]
@@ -468,8 +773,38 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 for k in ("incidents", "orders")
             ):
                 raise ValueError("unknown_account")
+            if experimental and terms["experiment"].get("competency_revision"):
+                until = competency.verify(
+                    terms,
+                    contract["agent_id"],
+                    mandate,
+                    ctx["environment"],
+                    ctx["exam"],
+                    keys,
+                    now,
+                )
+                env = competency.active_spec(ctx["environment"], policy, row, until)
+            else:
+                env = qualified_member(
+                    ctx["environment"], ctx["exam"], policy, row, now
+                )
+            if sizing:
+                if not number(intent.quantity):
+                    raise ValueError("no_permitted_lot")
+                # Recompute after applying reconciled loss floors inside the reservation lock.
+                late = managed_risk.evaluate_increment(
+                    terms,
+                    env,
+                    account,
+                    quote["view"],
+                    number(intent.quantity),
+                    intent.side,
+                    contract["agent_id"],
+                )
+                if number(late["permitted"]) != number(intent.quantity):
+                    raise ValueError("risk_changed")
             reservation = evaluate(
-                intent, ctx, terms, policy, row, now, held, metrics, failures
+                intent, ctx, terms, policy, row, now, held, metrics, failures, env
             )
             deadline = min(
                 ctx["deadline_ms"],
@@ -477,11 +812,11 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 int(datetime.fromisoformat(terms["end"]).timestamp() * 1000),
                 quote["exchange_time"] + 15001,
                 quote["exchange_time"] + terms["max_quote_age_ms"] + 1,
-                ctx["environment"]["expires_ms"],
+                env["expires_ms"],
                 account["as_of"] + terms["max_quote_age_ms"] + 1,
             )
             checked = clock()
-            if "RISK-004" in ctx["dependencies"]:
+            if "RISK-004" in ctx.get("dependencies", {}):
                 expiry = ctx["dependencies"]["RISK-004"]["result"]["expires_at"]
                 deadline = min(
                     deadline, int(datetime.fromisoformat(expiry).timestamp() * 1000)
@@ -502,6 +837,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         if failures:
             reservation = None
         result = {
+            **({"experiment": mandate} if experimental else {}),
+            **({"sizing": sizing} if sizing else {}),
             "schema": "arm-a-003/v1",
             "order_digest": digest(vars(intent)),
             "mode": "paper",
@@ -515,9 +852,21 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             "frame": frame_id,
             "observed_ms": now,
             "expires_ms": deadline,
-            "listing_id": "bybit:linear:" + terms["bybit_linear_perpetual"][0],
+            "listing_id": "bybit:linear:"
+            + (
+                account["symbol"]
+                if experimental and len(terms["bybit_linear_perpetual"]) > 1
+                else terms["bybit_linear_perpetual"][0]
+            ),
             "environment": policy["environment"],
             "exam": policy["exam"],
+            **(
+                {"spec_validation": digest(ctx["exam"]["validation"])}
+                if reservation
+                and experimental
+                and terms["experiment"].get("competency_revision")
+                else {}
+            ),
             "rule_version": policy["rule_version"],
             "portfolio": portfolio,
             "leverage": 1,
@@ -558,7 +907,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
 
 
 VETO_CODES = set(
-    """qualification_mismatch qualification_expired unknown_margin_tier
+    """no_permitted_lot risk_changed qualification_mismatch qualification_expired unknown_margin_tier
 unsupported_environment candidate_missing invalid_dependency admission_mismatch future_admission
 unreconciled_or_unavailable stale_account intent_expired invalid_intent leverage_forbidden
 invalid_account invalid_book expired_mandate unsupported_mandate incomplete_coverage

@@ -1,7 +1,7 @@
 """VM1 paper-only qualification against immutable public listing evidence."""
 
-from decimal import Decimal
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from bt.exec.adapters.bybit.instrument_cache import InstrumentSpec
 
@@ -36,8 +36,8 @@ def instant(ms):
     return datetime.fromtimestamp(ms / 1000, UTC)
 
 
-def exam_key(environment):
-    """Fixed paper scenarios. The independent examiner supplies recorded responses."""
+def validate_environment(environment):
+    """Validate adapter precision, settlement, simulation costs and margin tiers."""
     raw = environment["listing"]
     spec = InstrumentSpec.from_listing(raw, raw["symbol"])
     lot = raw["lotSizeFilter"]
@@ -85,6 +85,12 @@ def exam_key(environment):
         != positive(raw["fundingInterval"]) / 60
     ):
         raise ValueError("unknown_costs")
+    return raw, lot, rates
+
+
+def exam_key(environment):
+    """Legacy paper scenarios for existing approvals and the research-first path."""
+    raw, lot, rates = validate_environment(environment)
     return {
         "linear_long_two_100_to_110_usdt": "20",
         "inverse_long_100usd_100_to_200_base": "0.5",
@@ -131,3 +137,26 @@ def qualify(environment, exam, policy, row, now):
         or end - start > 86400000
     ):
         raise ValueError("qualification_expired")
+
+
+def member(environment, symbol):
+    return environment["members"][symbol] if "members" in environment else environment
+
+
+def qualified_member(environment, exams, policy, row, now):
+    """Verify the approved bundle before selecting the listing's own exam."""
+    symbol = row["symbol"]
+    env = member(environment, symbol)
+    if "members" in environment:
+        if (
+            digest(environment) != policy["environment"]
+            or digest(exams) != policy["exam"]
+            or set(exams) != set(environment["members"])
+        ):
+            raise ValueError("qualification_mismatch")
+        exams = exams[symbol]
+        policy = policy | {"environment": digest(env), "exam": digest(exams)}
+    if env["version"] != policy["rule_version"]:
+        raise ValueError("qualification_mismatch")
+    qualify(env, exams, policy, row, now)
+    return env
