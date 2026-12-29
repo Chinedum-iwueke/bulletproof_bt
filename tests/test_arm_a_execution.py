@@ -53,6 +53,7 @@ def fixture(
     basket=False,
     continuous=False,
     allocation=None,
+    pool=None,
 ):
     ctx, contract = sample()
     terms = contract["terms"]
@@ -82,6 +83,12 @@ def fixture(
                 terms["experiment"]["policy"].update(
                     registry="d" * 64, allocation_bps=allocation, stressed_loss_bps=600
                 )
+            if pool:
+                terms["experiment"]["policy"]["pool"] = pool | {
+                    "sleeves": {
+                        contract["agent_id"]: {"gross_cents": 7000, "loss_cents": 1500}
+                    }
+                }
         if cohort == "self_managed":
             contract["registration"]["slot"] = 5
             contract["interpretation"] = contract["interpretation"].replace(
@@ -649,5 +656,7 @@ def test_control_cannot_share_a_book(tmp_path, first):
     contract["terms"]["paper_risk"]["portfolio"] = str(uuid4())
     token = mac(book.keys["experiment"], "arm-a-experiment/v1:" + digest(contract))
     with pytest.raises(ValueError, match="private book"):
-        PaperBook(path, contract, book.policy, None, book.env, book.keys, admission=token)
+        PaperBook(
+            path, contract, book.policy, None, book.env, book.keys, admission=token
+        )
     reopen()

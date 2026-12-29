@@ -204,3 +204,71 @@ def test_registry_policy_enforced_before_order_and_fill(tmp_path, allocation, ex
         MS + 100, quote(ctx, MS + 100, size="2"), qualification=ctx["exam"], **OK
     )
     assert filled["kind"] == "filled" and D(filled["quantity"]) == D(expected)
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_concurrent_pool_ack_required_and_replayed(tmp_path, denied):
+    from bt.institutional.arm_a_risk import mac
+
+    pool = {"tightened_bps": 5000}
+    book, reopen, ctx, intent, risk, _ = fixture(
+        tmp_path / "shared",
+        cohort="architect",
+        continuous=True,
+        allocation=2000,
+        pool=pool,
+    )
+    with pytest.raises(ValueError, match="unjournaled reservation"):
+        reopen().reconcile(shutdown=True)
+    working = book.submit(intent, risk, MS)
+    event = working["event_id"]
+    key = book.keys["execution"]
+    proof = mac(key, "vm2:" + event)
+    with pytest.raises(ValueError, match="portfolio proof"):
+        book.acknowledge(event, proof)
+
+    def tick(n, factor=10000):
+        return reopen().tick(
+            MS + n,
+            quote(ctx, MS + n, size="2"),
+            qualification=ctx["exam"],
+            pool_factor=factor,
+            **OK,
+        )
+
+    assert tick(80) is None
+
+    def confirm(event):
+        packet = {
+            "portfolio_receipt": "e" * 64,
+            "pool_denied": denied,
+            "pool_factor": 10000,
+        }
+        packet["signature"] = mac(key, "pool:" + digest([event, packet]))
+        with pytest.raises(ValueError, match="portfolio proof"):
+            book.acknowledge(
+                event,
+                mac(key, "vm2:" + event),
+                pool_ack=packet | {"pool_denied": not denied},
+            )
+        book.acknowledge(event, mac(key, "vm2:" + event), pool_ack=packet)
+
+    confirm(event)
+    outcome = tick(100)
+    assert outcome["kind"] == ("veto" if denied else "filled")
+    confirm(outcome["event_id"])
+    assert reopen().reconcile(shutdown=True) == outcome
+    if not denied:
+        stop = tick(200, 5000)
+        assert stop["protecting"] and stop["halt"] == "margin"
+        assert tick(300, 0)["kind"] == "closed"
+
+
+def test_interruption_matrix(tmp_path):
+    from scripts.arm_risk_drills import exercise
+
+    results = exercise(tmp_path)
+    assert set(results) == {"quota", "journal", "manual_stop", "stale", "disconnect"}
+    assert all(
+        e["path"] == ["working", "partial", "halt", "closed"] for e in results.values()
+    )

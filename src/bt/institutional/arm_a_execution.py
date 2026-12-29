@@ -147,6 +147,15 @@ class PaperBook:
         )
         self.path = path
         self.agent = contract["agent_id"]
+        self.pool = ((self.exp or {}).get("policy") or {}).get("pool")
+        if self.pool:
+            require(
+                self.exp["cohort"] == "architect"
+                and managed_risk.managed(terms)
+                and self.agent in self.pool["sleeves"]
+                and contract["registration"]["slot"] != 5,
+                "invalid shared account",
+            )
         self.mandate = digest(contract)
         self.portfolio = risk["portfolio"]
         self.listing = "bybit:linear:" + terms["bybit_linear_perpetual"][0]
@@ -182,7 +191,11 @@ class PaperBook:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS isolated_control(singleton INTEGER PRIMARY KEY CHECK(singleton=1), mandate TEXT NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pool_ack(event TEXT PRIMARY KEY, grant TEXT NOT NULL)"
+            )
             for name in (
+                "pool_ack",
                 "experiment",
                 "paper_events",
                 "paper_ack",
@@ -556,6 +569,7 @@ class PaperBook:
         quota_ok,
         journal_ok,
         manual_stop=False,
+        pool_factor=None,
         qualification=None,
     ):
         """Independent watchdog. Invoke on a timer even with no model or quotes."""
@@ -583,6 +597,8 @@ class PaperBook:
             inputs = [now, frame, connected, quota_ok, journal_ok, manual_stop]
             if self.exp and self.exp.get("competency_revision"):
                 inputs.append(rules_expired)
+            if self.pool:
+                inputs.append(pool_factor)
             request = digest(inputs)
             old = self._duplicate(db, request, request)
             if old:
@@ -624,6 +640,38 @@ class PaperBook:
                 None,
             )
             held = D(s["quantity"])
+            if self.pool:
+                if (
+                    type(pool_factor) is not int
+                    or pool_factor not in (10000, self.pool["tightened_bps"])
+                    or not pool_factor
+                ):
+                    reason = reason or "margin"
+                    pool_factor = 0
+                confirmed = self._confirmed(db, s)
+                if confirmed:
+                    row = db.execute(
+                        "SELECT grant FROM pool_ack WHERE event=?", (s["event_id"],)
+                    ).fetchone()
+                    require(row, "missing shared acknowledgement")
+                    grant = self._verify_pool(s["event_id"], json.loads(row[0]))
+                    if (
+                        grant["pool_denied"]
+                        and D(s["remaining"])
+                        and not s["protecting"]
+                        and not reason
+                    ):
+                        s["remaining"] = "0"
+                        return self._append(db, s, request, request, now, "veto")
+                    pool_factor = min(pool_factor, grant["pool_factor"])
+                if (
+                    not confirmed
+                    and not reason
+                    and not held
+                    and D(s["remaining"])
+                    and now < s["expires_ms"]
+                ):
+                    return None
             if stamp and stamp < s["last_quote_ms"]:
                 reason = "stale"
                 view = None
@@ -673,7 +721,13 @@ class PaperBook:
                         positive(t["maintenance_margin_rate"]) for t in env["tiers"]
                     )
                     if managed_risk.managed(self.terms) and managed_risk.breached(
-                        self.terms, env, equity, max(D(0), D(s["peak"]) - pnl), notional
+                        self.terms,
+                        env,
+                        equity,
+                        max(D(0), D(s["peak"]) - pnl),
+                        notional,
+                        self.agent,
+                        pool_factor,
                     ):
                         reason = reason or "margin"
                     if equity <= maintenance:
@@ -726,6 +780,8 @@ class PaperBook:
                         equity,
                         max(D(0), D(s["peak"]) + self.endowment - equity),
                         gross,
+                        self.agent,
+                        pool_factor,
                     ):
                         reason = reason or "margin"
                     deviation = max(
@@ -836,7 +892,23 @@ class PaperBook:
                 "signature": mac(self.keys["execution"], "vm1:" + event["event_id"]),
             }
 
-    def acknowledge(self, event_id, proof):
+    def _verify_pool(self, event_id, ack):
+        require(isinstance(ack, dict), "missing portfolio proof")
+        grant = {k: v for k, v in ack.items() if k != "signature"}
+        require(
+            set(grant) == {"portfolio_receipt", "pool_denied", "pool_factor"}
+            and type(grant["pool_denied"]) is bool
+            and type(grant["pool_factor"]) is int
+            and grant["pool_factor"] in (0, 10000, self.pool["tightened_bps"])
+            and hmac.compare_digest(
+                ack.get("signature", ""),
+                mac(self.keys["execution"], "pool:" + digest([event_id, grant])),
+            ),
+            "invalid portfolio proof",
+        )
+        return grant
+
+    def acknowledge(self, event_id, proof, *, pool_ack=None):
         require(
             hmac.compare_digest(proof, mac(self.keys["execution"], "vm2:" + event_id)),
             "invalid acknowledgement",
@@ -855,9 +927,24 @@ class PaperBook:
                     ).fetchone(),
                     "acknowledgement gap",
                 )
+            if self.pool:
+                self._verify_pool(event_id, pool_ack)
+                db.execute(
+                    "INSERT OR IGNORE INTO pool_ack VALUES(?,?)",
+                    (event_id, json.dumps(pool_ack)),
+                )
+                require(
+                    json.loads(
+                        db.execute(
+                            "SELECT grant FROM pool_ack WHERE event=?", (event_id,)
+                        ).fetchone()[0]
+                    )
+                    == pool_ack,
+                    "conflicting pool proof",
+                )
             db.execute("INSERT OR IGNORE INTO paper_ack VALUES(?,?)", (event_id, proof))
 
-    def reconcile(self):
+    def reconcile(self, *, shutdown=False):
         with transaction(self.path) as db:
             s = self._head(db)
             require(self._confirmed(db, s), "unconfirmed journal")
@@ -875,6 +962,12 @@ class PaperBook:
                     and proof == mac(self.keys["execution"], "vm2:" + event_id),
                     "broken replay",
                 )
+                if self.pool:
+                    grant = db.execute(
+                        "SELECT grant FROM pool_ack WHERE event=?", (event_id,)
+                    ).fetchone()
+                    require(grant, "missing pool journal")
+                    self._verify_pool(event_id, json.loads(grant[0]))
                 previous = event_id
                 if D(e["fill_quantity"]):
                     fill(totals, D(e["fill_quantity"]), D(e["fill_price"]), D(e["fee"]))
@@ -885,6 +978,20 @@ class PaperBook:
                     "ledger mismatch",
                 )
             require(not D(s["remaining"]), "working order")
+            if (
+                shutdown
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='paper_risk'"
+                ).fetchone()
+            ):
+                require(
+                    not db.execute(
+                        "SELECT 1 FROM paper_risk r WHERE r.portfolio=? AND NOT EXISTS "
+                        "(SELECT 1 FROM paper_events e WHERE e.portfolio=r.portfolio AND e.source=r.intent)",
+                        (self.portfolio,),
+                    ).fetchone(),
+                    "unjournaled reservation",
+                )
             if not s["sequence"]:
                 return s
             db.execute(

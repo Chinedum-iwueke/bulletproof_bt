@@ -445,7 +445,7 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
     }
 
 
-def decision_intent(binding, context, *, terms=None, sizing=None):
+def decision_intent(binding, context, *, terms=None, sizing=None, agent=None):
     """Use the executable side of the decision frame and round toward zero."""
     account = context["account"]
     row = next(
@@ -479,7 +479,13 @@ def decision_intent(binding, context, *, terms=None, sizing=None):
     if managed and abs(target) > abs(held * price):
         env = member(context["environment"], account["symbol"])
         result = managed_risk.evaluate_increment(
-            terms, env, account, view, abs(delta), side
+            terms,
+            env,
+            account,
+            view,
+            abs(delta),
+            side,
+            agent or binding.get("proposal", {}).get("agent_id"),
         )
         if sizing is not None:
             sizing.update(
@@ -557,7 +563,11 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         ):
             raise ValueError("decision_mismatch")
         if intent != decision_intent(
-            binding, ctx, terms=contract["terms"], sizing=sizing
+            binding,
+            ctx,
+            terms=contract["terms"],
+            sizing=sizing,
+            agent=contract["agent_id"],
         ):
             raise ValueError("target_mismatch")
     if (
@@ -789,6 +799,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                     quote["view"],
                     number(intent.quantity),
                     intent.side,
+                    contract["agent_id"],
                 )
                 if number(late["permitted"]) != number(intent.quantity):
                     raise ValueError("risk_changed")

@@ -316,7 +316,7 @@ def dispatch_limits(terms, equity, daily, rolling):
     }
 
 
-def evaluate_increment(terms, env, account, view, quantity, side):
+def evaluate_increment(terms, env, account, view, quantity, side, agent=None):
     equity = number(account["equity"]) * 100
     held = abs(number(account["quantity"])) * positive(view["markPrice"]) * 100
     book = {
@@ -332,14 +332,24 @@ def evaluate_increment(terms, env, account, view, quantity, side):
         number(account["daily_loss"]) * 100,
         number(account["rolling_drawdown"]) * 100,
     )
+    pool = terms["experiment"]["policy"].get("pool")
+    if pool:
+        for k in ("gross_cents", "loss_cents"):
+            limits[k] = min(limits[k], pool["sleeves"][agent][k])
     return size(limits, env, book, view, quantity, side)
 
 
-def breached(terms, env, equity, drawdown, gross):
+def breached(terms, env, equity, drawdown, gross, agent=None, factor=None):
     if equity <= 0:
         return True
     balance = equity * 100
     limits = dispatch_limits(terms, balance, drawdown * 100, drawdown * 100)
+    pool = terms["experiment"]["policy"].get("pool")
+    if pool:
+        if not factor:
+            return True
+        for k in ("gross_cents", "loss_cents"):
+            limits[k] = min(limits[k], pool["sleeves"][agent][k] * factor // 10000)
     return bool(
         stress(
             limits,
