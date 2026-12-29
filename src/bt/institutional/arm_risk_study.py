@@ -5,7 +5,7 @@ from decimal import localcontext
 from fractions import Fraction as F
 from math import ceil
 
-from .arm_a_competency import validate_snapshot
+from .arm_a_competency import validate_snapshot, market_check
 from .arm_a_qualification import member, positive
 from .arm_a_risk import verify_frame
 from .arm_risk import BP, alternatives, drawdowns, require, size, stats, stress
@@ -36,8 +36,15 @@ def evidence(a, data, at, feed_key):
         and all(c in "0123456789abcdef" for c in source["artifact"]),
         "unbound_source",
     )
+    expanded = a["contract"] == "paper" and len(a["products"]) > 8
     proof = validate_snapshot(
-        data["capture"], env, a["products"], digest(a), lambda: at, feed_key
+        data["capture"],
+        env,
+        a["products"],
+        digest(a),
+        lambda: at,
+        feed_key,
+        partial=expanded,
     )
     frame = verify_frame(data["frame"], feed_key, a["commit"])
     require(
@@ -77,9 +84,14 @@ def evidence(a, data, at, feed_key):
         ),
         "study_only",
     )
-    markets = {}
-    for symbol in a["products"]:
+
+    def inspect(symbol):
         spec = member(env, symbol)
+        require(
+            symbol in proof["body"]["evidence"]
+            and spec["version"] == a["rule_version"],
+            "rules_changed",
+        )
         (row,) = [
             r for r in frame["rows"] if r["listing_id"] == "bybit:linear:" + symbol
         ]
@@ -106,7 +118,40 @@ def evidence(a, data, at, feed_key):
             and abs(D(view["fundingRate"])) <= positive(spec["funding_cap"]),
             "dislocated_market",
         )
-        markets[symbol] = view
+        if expanded:
+            market_check(view, spec, a["divergence_bps"])
+        return view
+
+    markets = {}
+    excluded = {}
+    for symbol in a["products"]:
+        try:
+            markets[symbol] = inspect(symbol)
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            ArithmeticError,
+            AttributeError,
+        ) as exc:
+            if not expanded:
+                raise
+            excluded[symbol] = (
+                str(exc)
+                if str(exc)
+                in {
+                    "stale_listing",
+                    "rules_changed",
+                    "thin_depth",
+                    "dislocated_market",
+                    "invalid_tick",
+                }
+                else "invalid_quote"
+            )
+    if expanded:
+        require(
+            len(markets) >= min(10, len(a["products"])), "insufficient_fresh_coverage"
+        )
     h = stats(data["history"], at)
     return {
         "input_digest": digest(data),
@@ -119,6 +164,7 @@ def evidence(a, data, at, feed_key):
         "alternatives": alternatives(a, h),
         "account": book,
         "prices": markets,
+        **({"excluded": excluded} if expanded else {}),
         "qualification": digest(
             [a["contract"], a["margin"], a["venue_leverage"], a["environment"], proof]
         ),
@@ -154,14 +200,18 @@ def calculate(a, data, at, key, choice):
         }
         cases = {}
         reasons = set()
-        for symbol, view in report["prices"].items():
+        eligible = set(report["prices"])
+        for symbol in a["products"]:
+            view = report["prices"].get(symbol)
             spec = member(data["environment"], symbol)
             for side, touch in (("buy", "ask"), ("sell", "bid")):
                 request = D(book["equity_cents"]) * cap / BP
-                qty = request / (
-                    100 * max(positive(view["markPrice"]), positive(view[touch]))
-                )
-                permitted = size(bound, spec, book, view, qty, side)
+                permitted = None
+                if view is not None:
+                    qty = request / (
+                        100 * max(positive(view["markPrice"]), positive(view[touch]))
+                    )
+                    permitted = size(bound, spec, book, view, qty, side)
                 full = stress(bound, spec, book, request)
                 cases[symbol + ":" + side] = {
                     "requested_cents": str(request),
@@ -169,8 +219,14 @@ def calculate(a, data, at, key, choice):
                     "stress": full,
                 }
                 reasons.update(full["vetoes"])
-                if not D(permitted["permitted"]):
-                    reasons.add("zero_lots")
+                if permitted is not None and not D(permitted["permitted"]):
+                    if "excluded" not in report:
+                        reasons.add("zero_lots")
+                    eligible.discard(symbol)
+        if "excluded" in report:
+            report["executable_at_snapshot"] = sorted(eligible)
+            if len(eligible) < min(10, len(a["products"])):
+                reasons.add("insufficient_executable_coverage")
         paths = drawdowns(data["history"], cap)
         if (
             paths["ruined"]
@@ -231,15 +287,20 @@ def independent_checks(a, data, choice, report):
         symbol, side = name.split(":")
         spec = member(data["environment"], symbol)
         row = case["sizing"]
-        q = F(row["permitted"])
-        lot = spec["listing"]["lotSizeFilter"]
-        depth = F(report["prices"][symbol]["ask_size" if side == "buy" else "bid_size"])
-        require(
-            q % F(lot["qtyStep"]) == 0
-            and q <= depth
-            and q * 100 * max(F(row["mark"]), F(row["touch"])) <= requested,
-            "quantity_disagreement",
-        )
+        if symbol in report.get("excluded", {}):
+            require(row is None, "excluded_quantity")
+        else:
+            q = F(row["permitted"])
+            lot = spec["listing"]["lotSizeFilter"]
+            depth = F(
+                report["prices"][symbol]["ask_size" if side == "buy" else "bid_size"]
+            )
+            require(
+                q % F(lot["qtyStep"]) == 0
+                and q <= depth
+                and q * 100 * max(F(row["mark"]), F(row["touch"])) <= requested,
+                "quantity_disagreement",
+            )
         gross = requested + other + book["held_cents"]
         periods = (
             ceil(F(a["hold_seconds"], 3600) / F(spec["funding_interval_hours"])) + 1

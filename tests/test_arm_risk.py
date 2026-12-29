@@ -272,3 +272,53 @@ def test_interruption_matrix(tmp_path):
     assert all(
         e["path"] == ["working", "partial", "halt", "closed"] for e in results.values()
     )
+
+
+def test_large_paper_quarantine_and_reinstatement(tmp_path):
+    from tests.test_arm_a_execution import resign
+
+    a, data, key, c = study(tmp_path)
+    members = data["environment"]["members"]
+    rows = data["frame"]["receipt"]["result"]["rows"]
+    original = next(r for r in rows if r["listing_id"] == "bybit:linear:BTCUSDT")
+    for i in range(12):
+        symbol = f"XX{i}USDT"
+        spec = deepcopy(members["BTCUSDT"])
+        spec["listing"].update(symbol=symbol, baseCoin=f"XX{i}")
+        members[symbol] = spec
+        row = deepcopy(original)
+        row.update(
+            symbol=symbol,
+            listing_id="bybit:linear:" + symbol,
+            revision=digest(spec["listing"]),
+        )
+        rows.append(row)
+    a.update(products=list(members), environment=digest(data["environment"]))
+    data["capture"] = capture(
+        Public(data["environment"], NOW), a["products"], lambda: NOW, key
+    )
+    clean = deepcopy(data)
+    rows[-1]["state"] = "stale"
+    rows[-2]["quote"]["view"]["indexPrice"] = "1"
+    rows[-3]["quote"]["view"]["ask_size"] = "0.00001"
+    from bt.institutional.arm_a_competency import signature
+
+    cap = data["capture"]
+    cap["body"]["rows"].pop("XX8USDT")
+    cap["signature"] = signature(key, "arm-a-public-capture/v1", cap["body"])
+    resign(data["frame"], key)
+    report = calculate(a, data, MS, key, c)
+    assert report["status"] == "proposed"
+    assert set(report["excluded"]) == {"XX8USDT", "XX9USDT", "XX10USDT", "XX11USDT"}
+    assert len(report["executable_at_snapshot"]) == 10
+    assert len(independent_checks(a, data, c, report)["outage"]) == 28
+    assert report["cases"]["XX8USDT:buy"]["sizing"] is None
+    rows[-5]["state"] = "stale"
+    resign(data["frame"], key)
+    with pytest.raises(ValueError, match="insufficient_fresh_coverage"):
+        calculate(a, data, MS, key, c)
+    resign(clean["frame"], key)
+    assert len(calculate(a, clean, MS, key, c)["executable_at_snapshot"]) == 14
+    clean["capture"]["signature"] = "0" * 64
+    with pytest.raises(ValueError):
+        calculate(a, clean, MS, key, c)

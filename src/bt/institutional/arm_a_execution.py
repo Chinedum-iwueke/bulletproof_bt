@@ -486,22 +486,42 @@ class PaperBook:
         continuous = self.exp.get("competency_revision")
         expiry = self.validation_expiry(exam, now) if continuous else self.end
         stamp = self.end
+        expanded = bool(continuous and len(self.symbols) > 8)
+        index = {}
+        for row in data["rows"]:
+            index.setdefault(row["listing_id"], []).append(row)
         for key in self.terms_listings:
-            row = next(r for r in data["rows"] if r["listing_id"] == key)
-            if len(self.symbols) <= 8 or (
-                row["state"] == "fresh"
-                and row["stream"] == "subscribed"
-                and 0
-                <= now - row["quote"]["exchange_time"]
-                <= self.terms["max_quote_age_ms"]
-            ):
+            symbol = key.split(":")[-1]
+            if expanded:
+                env = member(self.env, symbol) | {"expires_ms": expiry}
+                try:
+                    (row,) = index[key]
+                    require(
+                        symbol in exam["validation"]["body"]["evidence"]
+                        and row["symbol"] == symbol,
+                        "unqualified_symbol",
+                    )
+                    competency.active_spec(self.env, risk, row, expiry)
+                    observed, view = self._validated_quote(data, now, key)
+                    competency.market_check(view, env, risk["divergence_bps"])
+                    views[key] = view
+                except (
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    ArithmeticError,
+                    AttributeError,
+                ):
+                    pass  # A missing instrument cannot be selected for a new decision.
+            else:
+                (row,) = index[key]
                 observed, views[key] = self._validated_quote(data, now, key)
                 stamp = min(stamp, observed)
-            env = (
-                competency.active_spec(self.env, risk, row, expiry)
-                if continuous
-                else qualified_member(self.env, exam, risk, row, now)
-            )
+                env = (
+                    competency.active_spec(self.env, risk, row, expiry)
+                    if continuous
+                    else qualified_member(self.env, exam, risk, row, now)
+                )
             expiry = min(expiry, env["expires_ms"])
             listing = env["listing"]
             lot = listing["lotSizeFilter"]
@@ -544,6 +564,17 @@ class PaperBook:
                 )
             qty = D(state["quantity"])
             active = state["listing"] if qty else self.listing
+            if expanded:
+                # Only the selected decision rows bind quote age at VM2 reserve.
+                # Never let a stale unrelated row shorten this account attestation.
+                stamp = now
+                if qty:
+                    require(
+                        active.split(":")[-1] in exam["validation"]["body"]["evidence"],
+                        "unqualified_position",
+                    )
+                    stamp, views[active] = self._validated_quote(data, now, active)
+                    require(stamp >= state["last_quote_ms"], "stale_position")
             require(
                 active in views if qty else len(views) >= min(10, len(self.symbols)),
                 "insufficient fresh coverage",
@@ -565,6 +596,8 @@ class PaperBook:
                     stamp + self.terms["max_quote_age_ms"] + 1,
                 ),
             }
+            if expanded:
+                account["eligible_listings"] = sorted(views)
             if continuous:
                 account["spec_validation"] = digest(exam["validation"])
             scope = digest([self.mandate, frame["receipt"]["receipt_digest"], account])
@@ -595,7 +628,10 @@ class PaperBook:
             if self.exp and self.exp.get("competency_revision"):
                 try:
                     self.validation_expiry(qualification, now)
-                    rules_expired = False
+                    rules_expired = (
+                        listing.split(":")[-1]
+                        not in qualification["validation"]["body"]["evidence"]
+                    )
                 except (
                     KeyError,
                     ValueError,
@@ -813,6 +849,29 @@ class PaperBook:
                         or gross >= positive(env["tiers"][-1]["notional_cap"])
                     ):
                         reason = reason or "margin"
+            if self.exp and len(self.symbols) > 8:
+                if (
+                    not held
+                    and not D(s["remaining"])
+                    and reason in ("stale", "rules_expired")
+                ):
+                    # A flat book has no exposure to the previously traded contract.
+                    # The next entry always needs a fresh, verified lease.
+                    return None
+                if (
+                    not reason
+                    and view
+                    and D(s["remaining"])
+                    and not s["protecting"]
+                    and (not held or held * D(s["remaining"]) > 0)
+                ):
+                    try:
+                        competency.market_check(
+                            view, env, self.terms["paper_risk"]["divergence_bps"]
+                        )
+                    except (ValueError, KeyError, ArithmeticError, TypeError):
+                        s["remaining"] = "0"
+                        return self._append(db, s, request, request, now, "veto", ref)
             if reason and not s["halt"]:
                 s["halt"] = reason
                 s["remaining"] = "0"

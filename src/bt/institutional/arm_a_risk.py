@@ -783,7 +783,16 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                     keys,
                     now,
                 )
+                if (
+                    symbol not in ctx["exam"]["validation"]["body"]["evidence"]
+                    or row["symbol"] != symbol
+                ):
+                    raise ValueError("unqualified_symbol")
                 env = competency.active_spec(ctx["environment"], policy, row, until)
+                if len(terms["bybit_linear_perpetual"]) > 8 and not intent.reduce_only:
+                    competency.market_check(
+                        quote["view"], env, policy["divergence_bps"]
+                    )
             else:
                 env = qualified_member(
                     ctx["environment"], ctx["exam"], policy, row, now

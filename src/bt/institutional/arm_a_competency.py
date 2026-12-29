@@ -136,7 +136,14 @@ def capture(feed, symbols, clock, key):
         raise ValueError("invalid subscription")
     if len(symbols) > 8:
         with ThreadPoolExecutor(max_workers=4) as pool:
-            rows = dict(pool.map(fetch, symbols))
+
+            def isolated(symbol):
+                try:
+                    return fetch(symbol)
+                except Exception:  # Missing public data never grants eligibility.
+                    return symbol, {}
+
+            rows = dict(pool.map(isolated, symbols))
     else:
         rows = dict(map(fetch, symbols))
     body = {"started": started, "rows": rows}
@@ -148,7 +155,9 @@ def refresh(feed, environment, symbols, mandate, clock, key):
     return validate_snapshot(snapshot, environment, symbols, mandate, clock, key)
 
 
-def validate_snapshot(snapshot, environment, symbols, mandate, clock, key):
+def validate_snapshot(
+    snapshot, environment, symbols, mandate, clock, key, *, partial=False
+):
     """Compare complete public listing and ordered brackets to frozen terms.
     Fee is a signed simulation assumption, never inferred from a private account.
     """
@@ -162,7 +171,8 @@ def validate_snapshot(snapshot, environment, symbols, mandate, clock, key):
     current = clock()
     check(0 <= current - started < VALID_MS, "qualification_expired")
     evidence = {}
-    for symbol in symbols:
+
+    def validate_one(symbol):
         env = member(environment, symbol)
         validate_environment(env)
 
@@ -211,6 +221,21 @@ def validate_snapshot(snapshot, environment, symbols, mandate, clock, key):
             "rules_changed",
         )
         evidence[symbol] = digest([listing, tiers])
+
+    for symbol in symbols:
+        try:
+            validate_one(symbol)
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            ArithmeticError,
+            AttributeError,
+            IndexError,
+        ):
+            if not partial or len(symbols) <= 8:
+                raise
+    check(bool(evidence), "no_valid_specifications")
     check(current <= clock() < started + VALID_MS, "qualification_expired")
     body = {
         "mandate": mandate,
@@ -236,7 +261,14 @@ def verify(terms, agent, mandate, environment, packet, keys, now):
         and body["environment"]
         == digest(environment)
         == terms["paper_risk"]["environment"]
-        and set(body["evidence"]) == set(terms["bybit_linear_perpetual"])
+        and (
+            set(body["evidence"]) == set(terms["bybit_linear_perpetual"])
+            or (
+                len(terms["bybit_linear_perpetual"]) > 8
+                and bool(body["evidence"])
+                and set(body["evidence"]) < set(terms["bybit_linear_perpetual"])
+            )
+        )
     )
     start, end = body["observed_ms"], body["expires_ms"]
     check(
@@ -254,3 +286,32 @@ def active_spec(environment, policy, row, expiry):
         and digest(env["listing"]) == row["revision"]
     )
     return env | {"expires_ms": expiry}
+
+
+def market_check(view, spec, divergence, *, depth=True):
+    """Check one live contract. Existing positions retain a reduction path."""
+    mark = positive(view["markPrice"])
+    check(
+        all(
+            abs(positive(view[k]) - mark) * 10000 <= mark * divergence
+            for k in ("bid", "ask", "lastPrice", "indexPrice")
+        )
+        and abs(number(view["fundingRate"])) <= positive(spec["funding_cap"]),
+        "dislocated_market",
+    )
+    check(positive(view["bid"]) < positive(view["ask"]), "invalid_depth")
+    lot = spec["listing"]["lotSizeFilter"]
+    step = positive(lot["qtyStep"])
+    for side in ("ask", "bid"):
+        px = positive(view[side])
+        check(
+            px % positive(spec["listing"]["priceFilter"]["tickSize"]) == 0,
+            "invalid_tick",
+        )
+        available = positive(view[side + "_size"]) // step * step
+        if depth:
+            check(
+                available >= positive(lot["minOrderQty"])
+                and available * px >= positive(lot["minNotionalValue"]),
+                "thin_depth",
+            )

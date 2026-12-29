@@ -51,6 +51,7 @@ def fixture(
     preflight=None,
     target=10100,
     basket=False,
+    expanded=False,
     continuous=False,
     allocation=None,
     pool=None,
@@ -130,6 +131,21 @@ def fixture(
             revision=digest(eth["listing"]),
         )
         rows.append(other)
+        if expanded:
+            for i in range(12):
+                symbol = f"XX{i}USDT"
+                spec = deepcopy(eth)
+                spec["listing"].update(symbol=symbol, baseCoin=f"XX{i}")
+                ctx["environment"]["members"][symbol] = spec
+                terms["bybit_linear_perpetual"].append(symbol)
+                r = deepcopy(other)
+                r.update(
+                    symbol=symbol,
+                    listing_id="bybit:linear:" + symbol,
+                    revision=digest(spec["listing"]),
+                )
+                rows.append(r)
+            terms["paper_risk"]["environment"] = digest(ctx["environment"])
         resign(ctx["frame"], KEYS["feed"])
         ctx["account"]["symbol"] = "ETHUSDT"
     if continuous:
@@ -660,3 +676,39 @@ def test_control_cannot_share_a_book(tmp_path, first):
             path, contract, book.policy, None, book.env, book.keys, admission=token
         )
     reopen()
+
+
+def test_large_paper_attests_only_healthy_rows(tmp_path):
+    book, _, ctx, _, _, grant = fixture(
+        tmp_path / "expanded",
+        basket=True,
+        expanded=True,
+        continuous=True,
+        cohort="generalist",
+    )
+    book = PaperBook(
+        tmp_path / "flat",
+        grant["proposal"],
+        book.policy,
+        None,
+        book.env,
+        book.keys,
+        admission=grant["admission"],
+    )
+    frame = deepcopy(ctx["frame"])
+    rows = frame["receipt"]["result"]["rows"]
+    rows[-1]["state"] = "stale"
+    rows[-2]["quote"]["view"]["ask_size"] = "0.00001"
+    rows[-3]["quote"]["view"]["indexPrice"] = "1"
+    rows[-4]["revision"] = "0" * 64
+    resign(frame, KEYS["feed"])
+    proof = book.preflight(frame, ctx["exam"], NOW)
+    assert len(proof["eligible_listings"]) == 10
+    assert all(r["listing_id"] not in proof["eligible_listings"] for r in rows[-4:])
+    assert (
+        len(book.preflight(ctx["frame"], ctx["exam"], NOW)["eligible_listings"]) == 14
+    )
+    rows[-5]["state"] = "stale"
+    resign(frame, KEYS["feed"])
+    with pytest.raises(ValueError, match="insufficient fresh coverage"):
+        book.preflight(frame, ctx["exam"], NOW)
