@@ -57,6 +57,23 @@ def isolated_endowment(contract):
     exp = terms["experiment"]
     from .arm_a_onestep import COHORT, OBJECTIVE
 
+    mode = exp.get("positions")
+    leverage = terms["paper_risk"]["leverage"]
+    if mode:
+        if not (
+            mode["mode"] in ("one_way", "hedge")
+            and 1 <= mode["max_legs"] <= 200
+            and type(leverage) is int
+            and 1 <= leverage <= 150
+            and exp.get("competency_revision")
+            and exp.get("timing")
+            and (
+                not exp.get("policy") or (leverage == 1 and managed_risk.managed(terms))
+            )
+        ):
+            return False
+    elif leverage != 1:
+        return False
     if (reg["slot"] == 6) != (exp["cohort"] == COHORT):
         return False
     if exp["cohort"] == COHORT:
@@ -70,10 +87,9 @@ def isolated_endowment(contract):
             and terms["daily_drawdown_usdt_cents"] * 25 == cash
             and terms["total_drawdown_usdt_cents"] * 25 == cash * 2
             and cash <= 40000000
-            and terms["paper_risk"]["leverage"] == 1
-            and terms["max_exposure_usdt_cents"] == cash
+            and terms["max_exposure_usdt_cents"] == cash * leverage
             and all(
-                terms["paper_risk"][k] == cash
+                terms["paper_risk"][k] == cash * leverage
                 for k in ("gross_cents", "net_cents", "cluster_cents")
             )
             and datetime.fromisoformat(terms["end"])
@@ -89,18 +105,16 @@ def isolated_endowment(contract):
     return (
         not exp.get("policy")
         and not exp.get("challenge")
-        and policy["leverage"] == 1
+        and {policy[k] for k in ("gross_cents", "net_cents", "cluster_cents")}
+        | {terms["max_exposure_usdt_cents"]}
+        == {reg["virtual_usdt_cents"] * leverage}
         and datetime.fromisoformat(terms["end"])
         - datetime.fromisoformat(terms["start"])
         == timedelta(seconds=terms["max_hold_seconds"])
-        and {
-            policy[k]
-            for k in ("gross_cents", "net_cents", "cluster_cents", "loss_cents")
-        }
+        and {policy["loss_cents"]}
         | {
             terms[k]
             for k in (
-                "max_exposure_usdt_cents",
                 "daily_drawdown_usdt_cents",
                 "total_drawdown_usdt_cents",
             )
@@ -191,7 +205,12 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
     symbol = row["symbol"]
     if (
         account["portfolio"] != policy["portfolio"]
-        or account["mode"] != "cross_one_way"
+        or account["mode"]
+        != (
+            "cross_" + exp["positions"]["mode"]
+            if exp and exp.get("positions")
+            else "cross_one_way"
+        )
         or account["reconciled"] is not True
         or account["connector_ok"] is not True
         or account["journal_confirmed"] is not True
@@ -223,7 +242,10 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
         lot["maxOrderQty"]
     ) or qty * price < positive(lot["minNotionalValue"]):
         failures.append("venue_minimum_or_maximum")
-    if number(policy["leverage"]) != 1 or policy["version"] != "arm-a-003/v1":
+    multi = bool(exp and exp.get("positions"))
+    if (not multi and number(policy["leverage"]) != 1) or policy[
+        "version"
+    ] != "arm-a-003/v1":
         raise ValueError("leverage_forbidden")
 
     def cap(key):
@@ -314,7 +336,7 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
         gross=str(gross),
         net_bound=str(net),
         maximum=str(max_gross),
-        initial_margin=str(gross),
+        initial_margin=str(gross / policy["leverage"]),
         maintenance=str(maintenance),
         headroom=str(headroom),
         costs=str(costs),
@@ -342,6 +364,12 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
                 "aggregate_tier_unknown",
             ),
         ]:
+            if multi and reason not in (
+                "kill_active",
+                "gross_limit",
+                "correlation_limit",
+            ):
+                continue  # Exact aggregate tier, margin and stress checks run under the ledger lock.
             if autonomous and reason in {
                 "daily_stop",
                 "rolling_stop",
@@ -354,7 +382,13 @@ def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, 
     if exp:
         if qty % positive(lot["qtyStep"]) or price % tick:
             failures.append("venue_increment")
-        if other or pending or pending_exit or reserved or account["orders"]:
+        if (
+            (other and not multi)
+            or pending
+            or pending_exit
+            or reserved
+            or account["orders"]
+        ):
             failures.append("nonisolated_book")
         if not intent.reduce_only:
             if account["incidents"]:
@@ -583,6 +617,13 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ):
                 raise ValueError("decision_mismatch")
             binding["listing"] = approval["listing"]
+        if contract["terms"].get("experiment", {}).get("positions"):
+            binding["side"] = approval["side"]
+            if binding["side"] not in ("long", "short") or (
+                binding["target_signed_cents"]
+                and (binding["target_signed_cents"] > 0) != (binding["side"] == "long")
+            ):
+                raise ValueError("decision_mismatch")
         authority += digest(binding)
         if intent.intent_id != binding["intent_id"] or any(
             ctx[k] != binding[k] for k in ("parent", "episode", "deadline_ms")
@@ -638,6 +679,7 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
         held = []
         reservation = None
         account = ctx["account"]
+        multi = False
         if terms["model"] == "codex":
             if not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='experiment'"
@@ -662,7 +704,41 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 (portfolio,),
             ).fetchone()
             state = json.loads(previous[0]) if previous else None
-            if experimental:
+            multi = experimental and terms["experiment"].get("positions")
+            if multi:
+                from . import arm_a_margin as margin
+
+                listing = "bybit:linear:" + account["symbol"]
+                side = binding["side"]
+                capital = positive(contract["registration"]["virtual_usdt_cents"]) / 100
+                marks = margin.prices(
+                    terms, ctx["environment"], state, frame, now, [listing]
+                )
+                if any(
+                    k.split(":")[-1]
+                    not in ctx["exam"]["validation"]["body"]["evidence"]
+                    for k in marks
+                ):
+                    raise ValueError("unqualified_position")
+                snapshot = margin.simulate(
+                    terms, capital, state, marks, listing, side, now
+                )
+                cash = D(snapshot["equity"])
+                if state:
+                    state = margin.select_leg(state, listing, side)
+                if number(account["equity"]) > cash:
+                    raise ValueError("virtual_top_up")
+                other = D(snapshot["gross"]) - abs(number(account["quantity"])) * D(
+                    marks[listing]["mark"]
+                )
+                if (
+                    managed_risk.managed(terms)
+                    and number(account["other_gross"]) != other
+                ):
+                    raise ValueError("account_mismatch")
+                account = dict(account, other_gross=str(other))
+                ctx = dict(ctx, account=account)
+            elif experimental:
                 if (
                     state
                     and (number(state["quantity"]) or number(state["remaining"]))
@@ -710,7 +786,11 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                 ).fetchone()
                 or account["as_of"] < state["observed_ms"]
                 or account["version"] != state["sequence"] + 1
-                or (number(state["quantity"]) and state["episode"] != ctx["episode"])
+                or (
+                    not multi
+                    and number(state["quantity"])
+                    and state["episode"] != ctx["episode"]
+                )
             ):
                 raise ValueError("unreconciled_book")
             if (
@@ -844,8 +924,40 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             reservation = evaluate(
                 intent, ctx, terms, policy, row, now, held, metrics, failures, env
             )
+            if multi and not intent.reduce_only:
+                reason, projected = margin.assess(
+                    terms,
+                    capital,
+                    state,
+                    marks,
+                    listing,
+                    side,
+                    now,
+                    number(intent.quantity) * (1 if intent.side == "buy" else -1),
+                    number(intent.price),
+                )
+                if reason:
+                    failures.append(reason)
+                metrics.update(
+                    initial_margin=projected["initial"],
+                    maintenance=projected["maintenance"],
+                    gross=projected["gross"],
+                    headroom=projected["available"],
+                )
+                metrics.pop("risk_receipt", None)
+                metrics["risk_receipt"] = digest(
+                    [
+                        "paper-portfolio-check/v1",
+                        policy,
+                        account,
+                        projected,
+                        metrics,
+                        failures,
+                    ]
+                )
             if (
                 experimental
+                and not multi
                 and terms["experiment"]["cohort"] == "hyro_one_step"
                 and not intent.reduce_only
             ):
@@ -917,7 +1029,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             ),
             "rule_version": policy["rule_version"],
             "portfolio": portfolio,
-            "leverage": 1,
+            "leverage": policy["leverage"],
+            **({"side": side} if multi else {}),
             "status": "reserved" if reservation else "veto",
             "reasons": sorted(set(failures)),
             "metrics": metrics,

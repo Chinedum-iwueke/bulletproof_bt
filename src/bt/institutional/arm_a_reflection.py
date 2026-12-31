@@ -43,6 +43,8 @@ def ledger(job):
     path = []
     prior = job.get("baseline") or {}
     fixes = {x["fill"]: x for x in job["corrections"]}
+    portfolio = bool(job["events"] and job["events"][0].get("book"))
+    original, corrected = {}, {}
     for e in job["events"]:
         ref = e["event_id"]
         require(
@@ -52,12 +54,25 @@ def ledger(job):
             "invalid execution",
         )
         require(e["previous"] == prior.get("event_id", "0" * 64), "missing execution")
+        if portfolio:
+            leg = e["listing"] + "/" + e["side"]
+            if job.get("portfolio_leg") and job["portfolio_leg"] != leg:
+                prior = e
+                continue
+            if not job.get("portfolio_leg"):
+                for ledger, totals in ((original, state), (corrected, adjusted)):
+                    totals.update(ledger.get(leg, dict(quantity="0", entry="0")))
         qty = D(e["fill_quantity"])
         revised = e | fixes.get(ref, {})
         if qty:
             for book, item in ((state, e), (adjusted, revised)):
                 fill(book, qty, D(item["fill_price"]), D(item["fee"]))
+        if portfolio and not job.get("portfolio_leg"):
+            for ledger, totals in ((original, state), (corrected, adjusted)):
+                ledger[leg] = {k: totals[k] for k in ("quantity", "entry")}
         for k in ("quantity", "entry", "realized", "fees"):
+            if job.get("portfolio_leg") and k in ("fees", "realized"):
+                continue
             require(
                 D(state[k])
                 + (
@@ -85,7 +100,13 @@ def ledger(job):
                 "halt": e["halt"],
                 "gross": adjusted["realized"],
                 "fees": adjusted["fees"],
-                "funding": e["funding"],
+                "funding": (
+                    (e["book"]["closed"] or e["book"]["legs"].get(leg, {})).get(
+                        "funding", "0"
+                    )
+                    if job.get("portfolio_leg")
+                    else e["funding"]
+                ),
             }
         )
         prior = e
@@ -115,6 +136,8 @@ def _assess(j, observations):
             )
         before = [p for p in path if p["ms"] < j["start"]]
         base = before[-1] if before else j.get("baseline") or {}
+        if j.get("portfolio_leg"):
+            base = {}
         last = path[-1] if path else base
         costs = {
             k: str(D(last.get(k, 0)) - D(base.get(k, 0)))
@@ -131,7 +154,9 @@ def _assess(j, observations):
         "fill_count": sum(p["fill"] is not None for p in path),
     }
     if phase == "daily":
-        if D(last.get("quantity", 0)):
+        if D(last.get("quantity", 0)) or (
+            j["events"] and j["events"][-1].get("book", {}).get("legs")
+        ):
             unresolved.append("open exposure excluded from realized net")
         return result | {
             "decisions": j["counts"],

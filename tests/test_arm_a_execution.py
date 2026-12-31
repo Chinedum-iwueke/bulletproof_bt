@@ -56,6 +56,7 @@ def fixture(
     continuous=False,
     allocation=None,
     pool=None,
+    leverage=None,
 ):
     ctx, contract = sample()
     terms = contract["terms"]
@@ -174,6 +175,16 @@ def fixture(
             terms["paper_risk"]["environment"] = digest(ctx["environment"])
         resign(ctx["frame"], KEYS["feed"])
         ctx["account"]["symbol"] = "ETHUSDT"
+    if leverage:
+        ctx["account"]["mode"] = "cross_hedge"
+        terms["experiment"]["positions"] = {"mode": "hedge", "max_legs": 4}
+        terms["paper_risk"].update(
+            leverage=leverage,
+            gross_cents=30000 * leverage,
+            net_cents=30000 * leverage,
+            cluster_cents=30000 * leverage,
+        )
+        terms["max_exposure_usdt_cents"] = 30000 * leverage
     if timed:
         terms["experiment"]["timing"] = {
             "execution_ms": 900,
@@ -205,6 +216,8 @@ def fixture(
     binding.update(intent_id=str(uuid4()), target_signed_cents=target, action="enter")
     if basket:
         binding["listing"] = ETH
+    if leverage:
+        binding["side"] = "long" if target > 0 else "short"
     if continuous:
         from tests.arm_a_public_fixture import renew
 
@@ -830,7 +843,9 @@ def test_one_step_independent_gate(tmp_path, veto):
                 receive_time=stamp,
                 sequence=stamp,
             )
-            row["quote"]["view"].update(ask="100.9", bid="100", ask_size="3", bid_size="3")
+            row["quote"]["view"].update(
+                ask="100.9", bid="100", ask_size="3", bid_size="3"
+            )
             resign(frame, KEYS["feed"])
             result = book.tick(
                 stamp, frame, manual_stop=stop, qualification=ctx["exam"], **OK
@@ -839,8 +854,185 @@ def test_one_step_independent_gate(tmp_path, veto):
             return result
 
         first = tick(100)
-        assert first["kind"] == "filled", (first.get("gate"),first.get("halt"))
+        assert first["kind"] == "filled", (first.get("gate"), first.get("halt"))
         assert tick(200, True)["protecting"]
         closed = tick(300)
         assert closed["kind"] == "closed"
         assert closed["one_step"]["last_net"] == closed["net"]
+
+
+def portfolio_frame(ctx, at, short=False):
+    f = quote(ctx, at, ask="100.9", bid="100", size="10")
+    for row in f["receipt"]["result"]["rows"]:
+        if row["listing_id"] in (KEY, ETH):
+            q = row["quote"]
+            q.update(exchange_time=at, source_time=at, receive_time=at, sequence=at)
+            q["view"].update(
+                ask="100.9",
+                bid="100.1" if short else "100",
+                ask_size="10",
+                bid_size="10",
+            )
+    return resign(f, KEYS["feed"])
+
+
+def test_portfolio_hedge_and_protection(tmp_path):
+    book, reopen, ctx, intent, risk, grant = fixture(
+        tmp_path / "book",
+        cohort="self_managed",
+        continuous=True,
+        basket=True,
+        timed=True,
+        leverage=3,
+    )
+    assert risk["receipt"]["result"]["leverage"] == 3
+    book.submit(intent, risk, MS, observation=ctx["frame"])
+    ack(book)
+
+    def frame(at, short=False):
+        return portfolio_frame(ctx, at, short)
+
+    def tick(offset, stop=False, short=False):
+        at = MS + offset
+        e = book.tick(
+            at, frame(at, short), manual_stop=stop, qualification=ctx["exam"], **OK
+        )
+        ack(book)
+        return e
+
+    first = tick(100)
+    assert first["kind"] == "filled", first
+    book = reopen()
+
+    def enter(name, offset):
+        at = MS + offset
+        state = book.reconcile()
+        obs = frame(at)
+        proof = book.preflight(obs, ctx["exam"], at)
+        account = ctx["account"] | dict(
+            symbol=name.split(":")[-1],
+            equity=str(Decimal(proof["equity_cents"]) / 100),
+            as_of=at,
+            version=state["sequence"] + 1,
+            quantity="0",
+        )
+        binding = dict(
+            listing=name,
+            side="short",
+            episode=str(uuid4()),
+            parent=str(uuid4()),
+            intent_id=str(uuid4()),
+            target_signed_cents=-12000,
+            action="enter",
+            deadline_ms=at + 750,
+        )
+        context = (
+            ctx
+            | dict(
+                frame=obs,
+                account=account,
+                expected_version=account["version"],
+                received_ms=at,
+            )
+            | {k: binding[k] for k in ("episode", "parent", "deadline_ms")}
+        )
+        ref = obs["receipt"]["receipt_digest"]
+        approval = (
+            grant
+            | binding
+            | dict(
+                frame=ref,
+                signature=mac(KEYS["authority"], book.mandate + ref + digest(binding)),
+            )
+        )
+        order = decision_intent(approval, context)
+        envelope = paper_risk_receipt(
+            book.path,
+            intent=order,
+            context=context,
+            approval=approval,
+            keys=book.keys,
+            clock=lambda: at,
+        )
+        assert envelope["receipt"]["result"]["status"] == "reserved", envelope[
+            "receipt"
+        ]["result"]
+        book.submit(order, envelope, at, observation=obs)
+        ack(book)
+        e = tick(offset + 100, short=True)
+        assert e["kind"] == "filled", e.get("gate")
+        return e
+
+    enter(KEY, 200)
+    third = enter(ETH, 400)
+    assert len(third["book"]["legs"]) == 3
+    assert Decimal(third["book"]["gross"]) > 300
+    assert Decimal(third["book"]["initial"]) < 150
+    assert Decimal(third["book"]["net_exposure"]) < 0
+    assert tick(600, True)["protecting"]
+    for offset in (700, 800):
+        obs = frame(MS + offset)
+        for row in obs["receipt"]["result"]["rows"]:
+            if row["listing_id"] == ETH:
+                row["state"] = "stale"
+        result = book.tick(
+            MS + offset,
+            resign(obs, KEYS["feed"]),
+            manual_stop=True,
+            qualification=ctx["exam"],
+            **OK,
+        )
+        ack(book)
+        assert result["listing"] == KEY
+        assert result["kind"] == ("halt" if offset == 700 else "closed")
+    for offset in (900, 1100):
+        assert tick(offset, True)["protecting"]
+        closed = tick(offset + 100, True)
+        assert closed["kind"] == "closed"
+    assert not reopen().reconcile(shutdown=True)["book"]["legs"]
+
+    import json, sqlite3, os
+    from bt.institutional.arm_a_reflection import ledger
+
+    with sqlite3.connect(book.path) as db:
+        events = [
+            json.loads(row[0])
+            for row in db.execute("SELECT payload FROM paper_events ORDER BY seq")
+        ]
+    job = dict(events=events, corrections=[])
+    path = ledger(job)
+    assert len(path) == len(events)
+    paths = [ledger(job | dict(portfolio_leg=k)) for k in third["book"]["legs"]]
+    assert all(series[-1]["kind"] == "closed" for series in paths)
+    for field in ("gross", "fees", "funding"):
+        assert sum(Decimal(series[-1][field]) for series in paths) == Decimal(
+            path[-1][field]
+        )
+    if output := os.environ.get("ARM_A_PORTFOLIO_REPLAY"):
+        from pathlib import Path
+
+        Path(output).write_text(
+            json.dumps(dict(events=events, terms=book.terms, cash=str(book.endowment)))
+        )
+
+
+@pytest.mark.parametrize("cohort", ["generalist", "hyro_one_step"])
+def test_portfolio_mandate_overlay(tmp_path, cohort):
+    book, _, ctx, intent, risk, _ = fixture(
+        tmp_path / "book",
+        cohort=cohort,
+        continuous=True,
+        basket=True,
+        timed=True,
+        leverage=2,
+    )
+    result = risk["receipt"]["result"]
+    assert result["status"] == "reserved", result
+    book.submit(intent, risk, MS, observation=ctx["frame"])
+    ack(book)
+    event = book.tick(
+        MS + 100, portfolio_frame(ctx, MS + 100), qualification=ctx["exam"], **OK
+    )
+    assert event["kind"] in ("filled", "partial"), event.get("gate")
+    assert event["book"]["leverage"] == 2
+    assert bool(event.get("one_step")) == (cohort == "hyro_one_step")

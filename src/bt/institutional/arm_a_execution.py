@@ -13,6 +13,7 @@ from bt.exec.shadow import ProspectiveJournal
 from bt.portfolio_engine.candidate_service import validate_portfolio_candidate_dossier
 
 from . import arm_a_competency as competency
+from . import arm_a_margin as margin, arm_a_portfolio as portfolio
 from . import arm_risk as managed_risk
 from .arm_a_qualification import instant, member, positive, qualified_member
 from .arm_a_risk import PRODUCER, experimental_admission, mac, verify_frame
@@ -181,6 +182,7 @@ class PaperBook:
         else:
             require("members" not in environment, "unexpected basket")
         self.keys = keys
+        self.multi = bool(self.exp and self.exp.get("positions"))
         self.one_step = bool(self.exp and self.exp["cohort"] == "hyro_one_step")
         self.end = int(datetime.fromisoformat(terms["end"]).timestamp() * 1000)
         with transaction(path) as db:
@@ -337,7 +339,23 @@ class PaperBook:
         )
         if frame is None:
             event.pop("valuation", None)
-        if self.one_step:
+        if self.multi:
+            previous = self._head(db)
+            marks = event.pop("_marks", previous.get("book", {}).get("marks", {}))
+            book = portfolio.transition(
+                self.terms, self.endowment, previous, event, marks
+            )
+            event.update(
+                book=book,
+                funding=book["funding"],
+                net=str(D(event["realized"]) - D(event["fees"]) - D(book["funding"])),
+                peak=str(max(D(event["peak"]), D(book["equity"]) - self.endowment)),
+            )
+            if self.one_step:
+                event["one_step"] = portfolio.evaluation(
+                    self.terms, self.endowment, previous, event
+                )
+        elif self.one_step:
             from .arm_a_onestep import advance
 
             event["one_step"] = advance(self.terms, self._head(db), event)
@@ -395,7 +413,9 @@ class PaperBook:
                 not s["halt"] and not D(s["remaining"]) and self._confirmed(db, s),
                 "reconciliation required",
             )
-            if D(s["quantity"]):
+            if self.multi:
+                s = portfolio.select_leg(s, risk["listing_id"], risk["side"])
+            elif D(s["quantity"]):
                 require(
                     s["episode"] == risk["episode"]
                     and s["listing"] == risk["listing_id"],
@@ -577,7 +597,7 @@ class PaperBook:
             require(
                 not state["halt"]
                 and not D(state["remaining"])
-                and stamp >= state["last_quote_ms"]
+                and (self.multi or stamp >= state["last_quote_ms"])
                 and (
                     not state["sequence"]
                     or db.execute(
@@ -616,7 +636,7 @@ class PaperBook:
             )
             mark = positive(views[active]["markPrice"]) if qty else D(0)
             equity = self.endowment + D(state["net"]) + qty * (mark - D(state["entry"]))
-            require(equity > 0, "insolvent")
+            require(self.multi or equity > 0, "insolvent")
             position = int(qty * mark * 100)
             require(not qty or position, "unrepresentable position")
             account = {
@@ -631,6 +651,61 @@ class PaperBook:
                     stamp + self.terms["max_quote_age_ms"] + 1,
                 ),
             }
+            if self.multi:
+                names = [v["listing"] for v in portfolio.legs(state).values()]
+                require(
+                    all(
+                        n in views
+                        and n.split(":")[-1] in exam["validation"]["body"]["evidence"]
+                        for n in names
+                    ),
+                    "unqualified_position",
+                )
+                marks = margin.prices(self.terms, self.env, state, data, now)
+                snap = margin.simulate(
+                    self.terms, self.endowment, state, marks, self.listing, "long", now
+                )
+                require(
+                    D(snap["equity"]) > D(snap["maintenance"])
+                    and not snap["uncertain"],
+                    "margin",
+                )
+                positions = {}
+                details = {}
+                for k, v in snap["legs"].items():
+                    n = v["listing"]
+                    amount = int(D(v["quantity"]) * D(marks[n]["mark"]) * 100)
+                    require(amount, "unrepresentable position")
+                    positions[n] = positions.get(n, 0) + amount
+                    details[k] = dict(
+                        signed_cents=amount,
+                        entry=v["entry"],
+                        quantity=v["quantity"],
+                        opened_ms=v["opened_ms"],
+                    )
+                    account["qualified_until"] = min(
+                        account["qualified_until"],
+                        marks[n]["stamp"] + self.terms["max_quote_age_ms"] + 1,
+                    )
+                account.update(
+                    positions=positions,
+                    equity_cents=int(D(snap["equity"]) * 100),
+                    margin_book={
+                        k: snap[k]
+                        for k in (
+                            "leverage",
+                            "anchor",
+                            "initial",
+                            "maintenance",
+                            "available",
+                            "gross",
+                            "floating",
+                            "net_exposure",
+                            "funding",
+                        )
+                    }
+                    | {"legs": details},
+                )
             if expanded:
                 account["eligible_listings"] = sorted(views)
             if continuous:
@@ -657,6 +732,38 @@ class PaperBook:
             s = self._head(db)
             if not s["sequence"]:
                 return None
+            switching = False
+            if self.multi and portfolio.legs(s):
+                idle = not D(s["quantity"]) and not D(s["remaining"])
+                draining = s["halt"] and s["protecting"] and frame
+                candidates = list(portfolio.legs(s).values())
+                chosen = candidates[0] if idle else None
+                if draining:
+                    candidates.sort(key=lambda v: v["listing"] != s["listing"])
+                    for candidate in candidates:
+                        name = candidate["listing"]
+                        try:
+                            stamp, _ = self._quote(frame, now, name)
+                        except (
+                            KeyError,
+                            ValueError,
+                            ArithmeticError,
+                            TypeError,
+                            AttributeError,
+                        ):
+                            continue
+                        last = portfolio.select_leg(s, name, candidate["side"])[
+                            "last_quote_ms"
+                        ]
+                        if stamp <= last:
+                            continue
+                        if idle or name != s["listing"]:
+                            chosen = candidate
+                        break
+                if chosen:
+                    s = portfolio.select_leg(s, chosen["listing"], chosen["side"])
+                    s.update(chosen["binding"])
+                    switching = True
             listing = s["listing"]
             env = member(self.env, listing.split(":")[-1])
             rules_expired = now >= env["expires_ms"]
@@ -772,7 +879,82 @@ class PaperBook:
                     ),
                 }
             periods = 0
-            if held:
+            if self.multi:
+                if switching and s["halt"]:
+                    s.update(
+                        protecting=True,
+                        remaining=str(-held),
+                        eligible_ms=now + self.policy["latency_ms"],
+                    )
+                    return self._append(db, s, request, request, now, "halt")
+                if view:
+                    try:
+                        data = verify_frame(
+                            frame, self.keys["feed"], self.policy["source_commit"]
+                        )
+                        marks = margin.prices(
+                            self.terms, self.env, s, data, now, [listing]
+                        )
+                        s["_marks"] = marks
+                        if not rules_expired and any(
+                            n.split(":")[-1]
+                            not in qualification["validation"]["body"]["evidence"]
+                            for n in marks
+                        ):
+                            reason = reason or "rules_expired"
+                        snap = margin.simulate(
+                            self.terms,
+                            self.endowment,
+                            s,
+                            marks,
+                            listing,
+                            s["side"],
+                            now,
+                        )
+                        violation = portfolio.gate(
+                            self.terms, self.endowment, snap, s, now, increase=False
+                        )
+                        if margin.policy_breach(
+                            self.terms,
+                            self.env,
+                            snap,
+                            s,
+                            self.endowment,
+                            self.agent,
+                            pool_factor,
+                        ):
+                            reason = reason or "margin"
+                        if violation:
+                            reason = reason or (
+                                violation
+                                if violation in ("liquidation", "loss")
+                                else "one_step"
+                                if violation.startswith("one_step")
+                                else "margin"
+                            )
+                        if any(
+                            now
+                            >= v["opened_ms"] + self.terms["max_hold_seconds"] * 1000
+                            for v in snap["legs"].values()
+                        ):
+                            reason = reason or "holding_limit"
+                    except (ValueError, KeyError, ArithmeticError, TypeError):
+                        reason = reason or "stale"
+                        # Permit independent reductions on a fresh executable leg.
+                        if s["protecting"]:
+                            marks = dict(s["book"]["marks"])
+                            try:
+                                marks.update(
+                                    margin.prices(
+                                        self.terms, self.env, None, data, now, [listing]
+                                    )
+                                )
+                            except (ValueError, KeyError, ArithmeticError, TypeError):
+                                return None
+                            s["_marks"] = marks
+                if switching and not reason and fresh:
+                    return self._append(db, s, request, request, now, "mark", ref)
+            elif held:
                 # Conservative reserve at every UTC funding boundary. Never credit predicted funding.
                 period = int(positive(env["funding_interval_hours"]) * 3600000)
                 periods = now // period - s["observed_ms"] // period
@@ -848,7 +1030,13 @@ class PaperBook:
                     self.terms["total_drawdown_usdt_cents"],
                 ):
                     reason = reason or "loss"
-            if self.exp and view and not s["halt"] and D(s["remaining"]):
+            if (
+                not self.multi
+                and self.exp
+                and view
+                and not s["halt"]
+                and D(s["remaining"])
+            ):
                 # Re-price pending increases before each partial fill. Never
                 # enlarge a reservation or veto an emergency reduction here.
                 remaining = D(s["remaining"])
@@ -1017,7 +1205,32 @@ class PaperBook:
                 return self._append(db, s, request, request, now, "no_fill", ref)
             signed = min(abs(remaining), available) * (1 if buy else -1)
             fee = abs(signed) * price * positive(env["fee_rate"])
-            if self.one_step and held * signed >= 0:
+            if self.multi and held * signed >= 0:
+                gate, projected = margin.assess(
+                    self.terms,
+                    self.endowment,
+                    s,
+                    s["_marks"],
+                    listing,
+                    s["side"],
+                    now,
+                    signed,
+                    price,
+                )
+                if margin.policy_breach(
+                    self.terms,
+                    self.env,
+                    projected,
+                    s,
+                    self.endowment,
+                    self.agent,
+                    pool_factor,
+                ):
+                    gate = gate or "loss_budget"
+                if gate:
+                    s.update(remaining="0", gate=gate)
+                    return self._append(db, s, request, request, now, "veto", ref)
+            elif self.one_step and held * signed >= 0:
                 from .arm_a_onestep import block
 
                 after = equity + signed * (mark - price) - fee
@@ -1129,6 +1342,7 @@ class PaperBook:
             require(self._confirmed(db, s), "unconfirmed journal")
             totals = {"quantity": "0", "entry": "0", "realized": "0", "fees": "0"}
             previous = ZERO
+            prior = {}
             for payload, proof in db.execute(
                 "SELECT payload,proof FROM paper_events LEFT JOIN paper_ack USING(event) WHERE portfolio=? ORDER BY seq",
                 (self.portfolio,),
@@ -1148,7 +1362,22 @@ class PaperBook:
                     require(grant, "missing pool journal")
                     self._verify_pool(event_id, json.loads(grant[0]))
                 previous = event_id
-                if D(e["fill_quantity"]):
+                if self.multi:
+                    totals.update(
+                        quantity=e["quantity"],
+                        entry=e["entry"],
+                        realized=e["realized"],
+                        fees=str(D(totals["fees"]) + D(e["fee"])),
+                    )
+                    require(
+                        portfolio.transition(
+                            self.terms, self.endowment, prior, e, e["book"]["marks"]
+                        )
+                        == e["book"],
+                        "portfolio mismatch",
+                    )
+                    prior = e
+                elif D(e["fill_quantity"]):
                     fill(totals, D(e["fill_quantity"]), D(e["fill_price"]), D(e["fee"]))
                 require(
                     all(D(e[k]) == D(v) for k, v in totals.items())
@@ -1173,6 +1402,14 @@ class PaperBook:
                 )
             if not s["sequence"]:
                 return s
+            if self.multi:
+                # A protective drain may end on an older entry's intent.
+                db.execute(
+                    """INSERT OR IGNORE INTO paper_reconciled
+                    SELECT source,event FROM paper_events WHERE portfolio=? AND source IN
+                    (SELECT intent FROM paper_risk WHERE portfolio=?)""",
+                    (self.portfolio, self.portfolio),
+                )
             db.execute(
                 "INSERT OR IGNORE INTO paper_reconciled VALUES(?,?)",
                 (s["intent_id"], s["event_id"]),
@@ -1192,7 +1429,11 @@ class PaperBook:
     def seal(self, path, dataset_digest):
         s = self.reconcile()
         require(
-            not D(s["quantity"]) and s["sequence"] and not path.exists(), "not sealable"
+            not portfolio.legs(s)
+            and not D(s["quantity"])
+            and s["sequence"]
+            and not path.exists(),
+            "not sealable",
         )
         journal = ProspectiveJournal(
             path,

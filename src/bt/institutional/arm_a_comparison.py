@@ -189,7 +189,28 @@ def risk_path(plan, events, path):
         pnl = D(row["gross"]) - D(row["fees"]) - D(row["funding"])
         liquidation = event["kind"] == "halt" and event["halt"] == "liquidation"
         liquidations += int(liquidation)
-        if held:
+        book = event.get("book")
+        if book and book["closed"]:
+            losses.append(D(book["closed"]["net"]))
+        if book and book["legs"]:
+            due = events[i + 1]["observed_ms"] if i + 1 < len(events) else plan["as_of"]
+            elapsed = max(0, due - row["ms"])
+            stamp = min(
+                book["marks"][v["listing"]]["stamp"] for v in book["legs"].values()
+            )
+            if book["uncertain"] or row["ms"] > stamp + plan["age_ms"]:
+                unknown += elapsed
+                equity = None
+                continue
+            duration = min(elapsed, max(0, stamp + plan["age_ms"] - row["ms"]))
+            observed += duration
+            unknown += elapsed - duration
+            equity = initial + pnl + D(book["floating"])
+            if equity > 0:
+                leverage.append(D(book["gross"]) / equity)
+            if equity <= D(book["maintenance"]) * D("1.2"):
+                near += duration
+        elif held:
             due = events[i + 1]["observed_ms"] if i + 1 < len(events) else plan["as_of"]
             elapsed = max(0, due - row["ms"])
             valuation = event.get("valuation")
@@ -213,7 +234,7 @@ def risk_path(plan, events, path):
                 near += duration
         else:
             equity = initial + pnl
-            if row["kind"] == "closed":
+            if not book and row["kind"] == "closed":
                 losses.append(pnl - last_close)
                 last_close = pnl
         peak = max(peak, equity)
@@ -300,7 +321,8 @@ def account(data):
     unresolved = bool(
         events
         and (
-            D(events[-1]["quantity"])
+            events[-1].get("book", {}).get("legs")
+            or D(events[-1]["quantity"])
             or D(events[-1]["remaining"])
             or events[-1]["protecting"]
         )
