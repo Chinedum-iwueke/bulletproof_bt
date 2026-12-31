@@ -55,6 +55,31 @@ def isolated_endowment(contract):
     terms = contract["terms"]
     reg = contract["registration"]
     exp = terms["experiment"]
+    from .arm_a_onestep import COHORT, OBJECTIVE
+
+    if (reg["slot"] == 6) != (exp["cohort"] == COHORT):
+        return False
+    if exp["cohort"] == COHORT:
+        cash = reg["virtual_usdt_cents"]
+        return (
+            not exp.get("challenge")
+            and exp.get("competency_revision")
+            and exp.get("timing")
+            and terms["objective"] == OBJECTIVE
+            and terms["reporting_timezone"] == "UTC"
+            and terms["daily_drawdown_usdt_cents"] * 25 == cash
+            and terms["total_drawdown_usdt_cents"] * 25 == cash * 2
+            and cash <= 40000000
+            and terms["paper_risk"]["leverage"] == 1
+            and terms["max_exposure_usdt_cents"] == cash
+            and all(
+                terms["paper_risk"][k] == cash
+                for k in ("gross_cents", "net_cents", "cluster_cents")
+            )
+            and datetime.fromisoformat(terms["end"])
+            - datetime.fromisoformat(terms["start"])
+            == timedelta(seconds=terms["max_hold_seconds"])
+        )
     control = exp["cohort"] == "self_managed"
     if (reg["slot"] == 5) != control:
         return False
@@ -102,7 +127,8 @@ def experimental_admission(contract, token, keys, commit):
         or exp["protection"] != "reduce_at_touch"
         or contract["mode"] != "paper_only"
         or terms["paper_risk"]["max_orders"] != 1
-        or exp["cohort"] not in ("generalist", "architect", "self_managed")
+        or exp["cohort"]
+        not in ("generalist", "architect", "self_managed", "hyro_one_step")
         or (exp["cohort"] == "architect") != bool(exp.get("policy"))
         or not isolated_endowment(contract)
     ):
@@ -158,7 +184,7 @@ def check_dependencies(deps, dossier, candidate, now):
 def evaluate(intent, ctx, terms, policy, row, now, reserved, metrics, failures, env):
     account = ctx["account"]
     exp = terms.get("experiment")
-    autonomous = exp and exp["cohort"] == "self_managed"
+    autonomous = exp and exp["cohort"] in ("self_managed", "hyro_one_step")
     if not exp:
         deps = ctx["dependencies"]
         check_dependencies(deps, ctx["portfolio"], policy["candidate"], now)
@@ -657,7 +683,10 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
                         cash += number(state["quantity"]) * (
                             positive(view["markPrice"]) - number(state["entry"])
                         )
-                if state and terms["experiment"]["cohort"] != "self_managed":
+                if state and terms["experiment"]["cohort"] not in (
+                    "self_managed",
+                    "hyro_one_step",
+                ):
                     # Bound both reported loss figures from below by ledger drawdown.
                     pnl = (
                         cash
@@ -815,6 +844,16 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             reservation = evaluate(
                 intent, ctx, terms, policy, row, now, held, metrics, failures, env
             )
+            if (
+                experimental
+                and terms["experiment"]["cohort"] == "hyro_one_step"
+                and not intent.reduce_only
+            ):
+                from .arm_a_onestep import block
+
+                gate = block(terms, state, now, number(metrics["gross"]), cash, symbol)
+                if gate:
+                    failures.append(gate)
             deadline = min(
                 ctx["deadline_ms"],
                 now + 5000,

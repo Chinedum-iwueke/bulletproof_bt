@@ -181,6 +181,7 @@ class PaperBook:
         else:
             require("members" not in environment, "unexpected basket")
         self.keys = keys
+        self.one_step = bool(self.exp and self.exp["cohort"] == "hyro_one_step")
         self.end = int(datetime.fromisoformat(terms["end"]).timestamp() * 1000)
         with transaction(path) as db:
             db.execute(
@@ -218,7 +219,7 @@ class PaperBook:
                         BEGIN SELECT RAISE(ABORT,'immutable'); END""")
             # Bind the entire database even across supervisor restarts. Existing
             # books retain their original immutable registration bytes.
-            if self.exp and self.exp["cohort"] == "self_managed":
+            if self.exp and self.exp["cohort"] in ("self_managed", "hyro_one_step"):
                 require(
                     not db.execute(
                         "SELECT 1 FROM experiment WHERE portfolio != ?",
@@ -336,6 +337,10 @@ class PaperBook:
         )
         if frame is None:
             event.pop("valuation", None)
+        if self.one_step:
+            from .arm_a_onestep import advance
+
+            event["one_step"] = advance(self.terms, self._head(db), event)
         event["event_id"] = digest(event)
         db.execute(
             "INSERT INTO paper_events VALUES(?,?,?,?,?,?)",
@@ -790,7 +795,29 @@ class PaperBook:
                     + held * (touch - D(s["entry"]))
                 )
                 s["peak"] = str(max(D(s["peak"]), pnl))
-                autonomous = self.exp and self.exp["cohort"] == "self_managed"
+                autonomous = self.exp and self.exp["cohort"] in (
+                    "self_managed",
+                    "hyro_one_step",
+                )
+                if self.one_step and view:
+                    from .arm_a_onestep import advance
+
+                    progress = advance(
+                        self.terms,
+                        self._head(db),
+                        dict(
+                            s,
+                            observed_ms=now,
+                            net=str(D(s["realized"]) - D(s["fees"]) - D(s["funding"])),
+                            fill_quantity="0",
+                        ),
+                    )
+                    if (
+                        progress["breaches"]
+                        or progress.get("missing_midnight")
+                        or progress.get("classification_review")
+                    ):
+                        reason = reason or "one_step"
                 if self.exp and view:
                     mark = positive(view["markPrice"])
                     equity = self.endowment + pnl + held * (mark - touch)
@@ -845,6 +872,17 @@ class PaperBook:
                         )
                         / 100
                     )
+                    if self.one_step and not reason and ref:
+                        from .arm_a_onestep import block
+
+                        gate = block(
+                            self.terms, s, now, gross, equity, listing.split(":")[-1]
+                        )
+                        if gate:
+                            s.update(remaining="0", gate=gate)
+                            return self._append(
+                                db, s, request, request, now, "veto", ref
+                            )
                     if self.exp.get("policy"):
                         cap = min(
                             cap,
@@ -979,6 +1017,21 @@ class PaperBook:
                 return self._append(db, s, request, request, now, "no_fill", ref)
             signed = min(abs(remaining), available) * (1 if buy else -1)
             fee = abs(signed) * price * positive(env["fee_rate"])
+            if self.one_step and held * signed >= 0:
+                from .arm_a_onestep import block
+
+                after = equity + signed * (mark - price) - fee
+                gate = block(
+                    self.terms,
+                    s,
+                    now,
+                    max(gross, abs(held + signed) * price),
+                    after,
+                    listing.split(":")[-1],
+                )
+                if gate:
+                    s.update(remaining="0", gate=gate)
+                    return self._append(db, s, request, request, now, "veto", ref)
             fill(s, signed, price, fee)
             s["remaining"] = str(remaining - signed)
             if not held:

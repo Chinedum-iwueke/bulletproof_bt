@@ -108,6 +108,31 @@ def fixture(
                 cluster_cents=30000,
                 loss_cents=30000,
             )
+    if cohort == "hyro_one_step":
+        from bt.institutional.arm_a_onestep import OBJECTIVE
+
+        contract["registration"]["slot"] = 6
+        terms.update(
+            objective=OBJECTIVE,
+            reporting_timezone="UTC",
+            max_hold_seconds=86400,
+            max_exposure_usdt_cents=30000,
+            daily_drawdown_usdt_cents=1200,
+            total_drawdown_usdt_cents=2400,
+        )
+        terms["paper_risk"].update(
+            gross_cents=30000, net_cents=30000, cluster_cents=30000, loss_cents=1200
+        )
+        if not veto:
+            terms["experiment"]["classifications"] = {
+                "ETHUSDT": dict(
+                    observed_ms=NOW,
+                    market_cap_usd=200000000,
+                    turnover_usd=6000000,
+                    innovation_zone=False,
+                    evidence="e" * 64,
+                )
+            }
     if basket:
         terms["bybit_linear_perpetual"].append("ETHUSDT")
         terms["experiment"].update(timing={"execution_ms": 900}, flat_scan_seconds=180)
@@ -151,8 +176,10 @@ def fixture(
         ctx["account"]["symbol"] = "ETHUSDT"
     if timed:
         terms["experiment"]["timing"] = {
-            "execution_ms": 900, "max_drift_bps": 10,
-            "horizon_seconds": 120, "reasoning_seconds": 60,
+            "execution_ms": 900,
+            "max_drift_bps": 10,
+            "horizon_seconds": 120,
+            "reasoning_seconds": 60,
         }
     if continuous:
         from tests.arm_a_public_fixture import enroll
@@ -172,7 +199,7 @@ def fixture(
         candidate_digest=nominated, port001_dossier_digest=dossier["dossier_digest"]
     )
     resign({"receipt": doc}, KEYS["risk"])
-    if veto and cohort != "architect":
+    if veto and cohort not in ("architect", "hyro_one_step"):
         ctx["account"]["kill"] = True
     binding = {k: ctx[k] for k in ("episode", "parent", "deadline_ms")}
     binding.update(intent_id=str(uuid4()), target_signed_cents=target, action="enter")
@@ -742,7 +769,6 @@ def test_large_paper_attests_only_healthy_rows(tmp_path):
         book.preflight(frame, ctx["exam"], NOW)
 
 
-
 @pytest.mark.parametrize("cohort", ["generalist", "self_managed"])
 def test_partial_fill_restart_keeps_original_tolerance(tmp_path, cohort):
     book, reopen, ctx, intent, risk, _ = fixture(
@@ -768,3 +794,53 @@ def test_partial_fill_restart_keeps_original_tolerance(tmp_path, cohort):
     assert exited["kind"] == "closed"
     ack(book)
     assert not Decimal(book.reconcile(shutdown=True)["quantity"])
+
+
+@pytest.mark.parametrize("veto", [True, False])
+def test_one_step_independent_gate(tmp_path, veto):
+    book, reopen, ctx, intent, envelope, grant = fixture(
+        tmp_path / "book",
+        cohort="hyro_one_step",
+        veto=veto,
+        timed=True,
+        continuous=True,
+        basket=True,
+    )
+    if veto:
+        assert "one_step_unverified_cap" in envelope["receipt"]["result"]["reasons"]
+    event = book.submit(intent, envelope, MS, observation=ctx["frame"])
+    assert event["one_step"]["absolute"] == "276.00"
+    assert event["one_step"]["breaches"] == []
+    assert list(reopen().pending())[0]["event"] == event
+
+    if not veto:
+        ack(book)
+
+        def tick(offset, stop=False):
+            stamp = MS + offset
+            frame = quote(ctx, stamp)
+            row = next(
+                row
+                for row in frame["receipt"]["result"]["rows"]
+                if row["listing_id"] == ETH
+            )
+            row["quote"].update(
+                exchange_time=stamp,
+                source_time=stamp,
+                receive_time=stamp,
+                sequence=stamp,
+            )
+            row["quote"]["view"].update(ask="100.9", bid="100", ask_size="3", bid_size="3")
+            resign(frame, KEYS["feed"])
+            result = book.tick(
+                stamp, frame, manual_stop=stop, qualification=ctx["exam"], **OK
+            )
+            ack(book)
+            return result
+
+        first = tick(100)
+        assert first["kind"] == "filled", (first.get("gate"),first.get("halt"))
+        assert tick(200, True)["protecting"]
+        closed = tick(300)
+        assert closed["kind"] == "closed"
+        assert closed["one_step"]["last_net"] == closed["net"]
