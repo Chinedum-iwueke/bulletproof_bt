@@ -101,6 +101,12 @@ def fill(state, signed, price, fee):
     )
 
 
+def check_drift(anchor, view, bps):
+    for key in ("bid", "ask", "markPrice"):
+        old, new = positive(anchor[key]), positive(view[key])
+        require(abs(new - old) * 10000 <= old * bps, "drift")
+
+
 class PaperBook:
     """Use the same private SQLite database as the ARM-A-003 reservation pool."""
 
@@ -195,7 +201,11 @@ class PaperBook:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS pool_ack(event TEXT PRIMARY KEY, grant TEXT NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS paper_anchor(intent TEXT PRIMARY KEY, prices TEXT NOT NULL)"
+            )
             for name in (
+                "paper_anchor",
                 "pool_ack",
                 "experiment",
                 "paper_events",
@@ -302,6 +312,8 @@ class PaperBook:
     ):
         instant(now)
         require(now >= event["observed_ms"], "clock regression")
+        if kind != "veto":
+            event.pop("gate", None)
         event.update(
             schema=VERSION,
             agent_id=self.agent,
@@ -338,7 +350,7 @@ class PaperBook:
         )
         return event
 
-    def submit(self, intent, envelope, now):
+    def submit(self, intent, envelope, now, *, observation=None):
         """Persist the proposal even for vetoes. No fills before VM2 acknowledgement."""
         doc = envelope["receipt"]
         risk = doc["result"]
@@ -385,6 +397,24 @@ class PaperBook:
                     "open episode",
                 )
             accepted = risk["status"] == "reserved"
+            timing = self.exp and self.exp.get("timing")
+            s.pop("gate", None)
+            if (
+                accepted
+                and not intent.reduce_only
+                and timing
+                and "max_drift_bps" in timing
+            ):
+                require(observation is not None, "missing observation")
+                data = verify_frame(
+                    observation, self.keys["feed"], self.policy["source_commit"]
+                )
+                _, view = self._validated_quote(data, data["as_of"], risk["listing_id"])
+                anchor = {k: view[k] for k in ("bid", "ask", "markPrice")}
+                db.execute(
+                    "INSERT INTO paper_anchor VALUES(?,?)",
+                    (intent.intent_id, json.dumps(anchor)),
+                )
             signed = (
                 positive(intent.quantity) * (1 if intent.side == "buy" else -1)
                 if accepted
@@ -858,20 +888,45 @@ class PaperBook:
                     # A flat book has no exposure to the previously traded contract.
                     # The next entry always needs a fresh, verified lease.
                     return None
-                if (
-                    not reason
-                    and view
-                    and D(s["remaining"])
-                    and not s["protecting"]
-                    and (not held or held * D(s["remaining"]) > 0)
-                ):
-                    try:
+            if (
+                self.exp
+                and not reason
+                and view
+                and D(s["remaining"])
+                and not s["protecting"]
+                and held * D(s["remaining"]) >= 0
+            ):
+                timing = self.exp.get("timing") or {}
+                try:
+                    if "max_drift_bps" in timing:
+                        anchor = db.execute(
+                            "SELECT prices FROM paper_anchor WHERE intent=?",
+                            (s["intent_id"],),
+                        ).fetchone()
+                        require(anchor, "missing_anchor")
+                        check_drift(
+                            json.loads(anchor[0]), view, timing["max_drift_bps"]
+                        )
+                    if len(self.symbols) > 8 or "max_drift_bps" in timing:
                         competency.market_check(
                             view, env, self.terms["paper_risk"]["divergence_bps"]
                         )
-                    except (ValueError, KeyError, ArithmeticError, TypeError):
-                        s["remaining"] = "0"
-                        return self._append(db, s, request, request, now, "veto", ref)
+                except (ValueError, KeyError, ArithmeticError, TypeError) as exc:
+                    s["remaining"] = "0"
+                    s["gate"] = (
+                        str(exc)
+                        if str(exc)
+                        in {
+                            "missing_anchor",
+                            "drift",
+                            "invalid_tick",
+                            "thin_depth",
+                            "dislocated_market",
+                            "invalid_depth",
+                        }
+                        else "invalid_depth"
+                    )
+                    return self._append(db, s, request, request, now, "veto", ref)
             if reason and not s["halt"]:
                 s["halt"] = reason
                 s["remaining"] = "0"

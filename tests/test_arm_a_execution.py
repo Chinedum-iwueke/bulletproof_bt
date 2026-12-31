@@ -50,6 +50,7 @@ def fixture(
     cohort=None,
     preflight=None,
     target=10100,
+    timed=False,
     basket=False,
     expanded=False,
     continuous=False,
@@ -148,6 +149,11 @@ def fixture(
             terms["paper_risk"]["environment"] = digest(ctx["environment"])
         resign(ctx["frame"], KEYS["feed"])
         ctx["account"]["symbol"] = "ETHUSDT"
+    if timed:
+        terms["experiment"]["timing"] = {
+            "execution_ms": 900, "max_drift_bps": 10,
+            "horizon_seconds": 120, "reasoning_seconds": 60,
+        }
     if continuous:
         from tests.arm_a_public_fixture import enroll
 
@@ -352,6 +358,28 @@ if __name__ == "__main__":
     from pathlib import Path
 
     with tempfile.TemporaryDirectory() as directory:
+        if os.getenv("TEST_CERT"):
+            from bt.institutional.arm_a_competency import capture
+            from tests.arm_a_public_fixture import Public
+
+            book, _, ctx, _, _, grant = fixture(
+                Path(directory) / "cert", cohort="generalist", continuous=True
+            )
+            env = ctx["environment"]
+            print(
+                json.dumps(
+                    {
+                        "frame": ctx["frame"],
+                        "contract": grant["proposal"],
+                        "environment": env,
+                        "competency": ctx["exam"]["competency"],
+                        "snapshot": capture(
+                            Public(env, NOW), ["BTCUSDT"], lambda: NOW, KEYS["feed"]
+                        ),
+                    }
+                )
+            )
+            raise SystemExit
         preflight = {}
         book, _, ctx, intent, risk, grant = fixture(
             Path(directory) / "book",
@@ -712,3 +740,31 @@ def test_large_paper_attests_only_healthy_rows(tmp_path):
     resign(frame, KEYS["feed"])
     with pytest.raises(ValueError, match="insufficient fresh coverage"):
         book.preflight(frame, ctx["exam"], NOW)
+
+
+
+@pytest.mark.parametrize("cohort", ["generalist", "self_managed"])
+def test_partial_fill_restart_keeps_original_tolerance(tmp_path, cohort):
+    book, reopen, ctx, intent, risk, _ = fixture(
+        tmp_path / "paper", timed=True, cohort=cohort
+    )
+    with pytest.raises(ValueError, match="missing observation"):
+        book.submit(intent, risk, MS)
+    first = book.submit(intent, risk, MS, observation=ctx["frame"])
+    assert book.submit(intent, risk, MS, observation=ctx["frame"]) == first
+    ack(book)
+    partial = book.tick(MS + 100, quote(ctx, MS + 100, ask="100.9", bid="100"), **OK)
+    assert partial["kind"] == "partial"
+    ack(book)
+    book = reopen()
+    denied = book.tick(MS + 200, quote(ctx, MS + 200, ask="100.8", bid="100"), **OK)
+    assert denied["kind"] == "veto" and denied["gate"] == "drift"
+    assert denied["quantity"] == partial["quantity"] and denied["remaining"] == "0"
+    ack(book)
+    stopped = book.tick(MS + 300, quote(ctx, MS + 300), manual_stop=True, **OK)
+    assert stopped["protecting"] and "gate" not in stopped
+    ack(book)
+    exited = book.tick(MS + 400, quote(ctx, MS + 400), **OK)
+    assert exited["kind"] == "closed"
+    ack(book)
+    assert not Decimal(book.reconcile(shutdown=True)["quantity"])

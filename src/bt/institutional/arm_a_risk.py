@@ -916,7 +916,8 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
 
 
 VETO_CODES = set(
-    """no_permitted_lot risk_changed qualification_mismatch qualification_expired unknown_margin_tier
+    """dislocated_market invalid_depth invalid_tick thin_depth unqualified_symbol
+no_permitted_lot risk_changed qualification_mismatch qualification_expired unknown_margin_tier
 unsupported_environment candidate_missing invalid_dependency admission_mismatch future_admission
 unreconciled_or_unavailable stale_account intent_expired invalid_intent leverage_forbidden
 invalid_account invalid_book expired_mandate unsupported_mandate incomplete_coverage
