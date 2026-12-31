@@ -157,9 +157,20 @@ def stress(a, env, account, notional):
     ):
         reasons.append("collateral")
     matrix = {}
-    for name, (g, s, f, haircut, corr, fill) in SHOCKS.items():
+    scenarios = dict(SHOCKS)
+    if a.get("controls"):
+        # Common ceiling for either direction. Reserve stressed exit costs on
+        # the entire book even if the trigger or hedge cannot execute.
+        scenarios.update(
+            long_wipeout=(1, 4, 3, 50, 1, 1), short_squeeze=(1, 4, 3, 50, 1, 1)
+        )
+    for name, (g, s, f, haircut, corr, fill) in scenarios.items():
         # Charge fees and reserve remaining margin even for the unfilled leg.
         shock = gap * g + slip * s
+        costs = fee + funding * f
+        if name in ("long_wipeout", "short_squeeze"):
+            shock = (D(1) if name == "long_wipeout" else D("1.30")) + slip * s
+            costs = (1 + shock) * costs
         stressed = gross * (1 + shock)
         tier = next(
             (t for t in tiers if stressed < 100 * positive(t["notional_cap"])), None
@@ -172,8 +183,8 @@ def stress(a, env, account, notional):
             reasons.append("tier")
         loss = up(
             (held + notional * fill) * shock
-            + other * (gap * max(corr, g) + slip * s)
-            + gross * (fee + funding * f)
+            + other * max(shock, gap * max(corr, g) + slip * s)
+            + gross * costs
             + collateral * haircut / BP
         )
         maintenance = up(stressed * mm)
@@ -299,6 +310,7 @@ def dispatch_limits(terms, equity, daily, rolling):
     return {
         "venue_leverage": 1,
         "margin": "cross",
+        "controls": policy.get("tail_floor"),
         "ceiling_bps": policy["allocation_bps"],
         "gross_cents": min(
             risk[k] for k in ("gross_cents", "net_cents", "cluster_cents")

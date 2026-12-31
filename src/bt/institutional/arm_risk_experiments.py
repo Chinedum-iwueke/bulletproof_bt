@@ -78,6 +78,10 @@ def compare(
             "ceiling_bps": cap,
             "loss_cents": account["equity_cents"] * loss_bps // 10000,
         }
+        if a.get("controls"):
+            bound.update(
+                {k: base["feasibility"][k] for k in ("gross_cents", "loss_cents")}
+            )
         with localcontext() as ctx:
             ctx.prec = 60
             request = Decimal(account["equity_cents"]) * cap / 10000
@@ -88,6 +92,19 @@ def compare(
         failures = sorted({v for s in shocks for v in s["vetoes"]})
         results[method] = choice | {
             "baseline": digest(base),
+            **(
+                {
+                    "two_sided": len(
+                        base.get("executable_at_snapshot", base["prices"])
+                    ),
+                    "extreme_loss_cents": max(
+                        c["stress"]["matrix"]["short_squeeze"]["loss_cents"]
+                        for c in base["cases"].values()
+                    ),
+                }
+                if a.get("controls")
+                else {}
+            ),
             "reasons": base["reasons"],
             "shock_vetoes": failures,
             "eligible": not failures and base["status"] == "proposed",

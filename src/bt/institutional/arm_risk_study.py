@@ -8,8 +8,46 @@ from math import ceil
 from .arm_a_competency import validate_snapshot, market_check
 from .arm_a_qualification import member, positive
 from .arm_a_risk import verify_frame
-from .arm_risk import BP, alternatives, drawdowns, require, size, stats, stress
+from .arm_risk import BP, alternatives, drawdowns, require, size, stats, stress, up
 from .receipt import digest
+
+
+def portfolio_diagnostics(rows):
+    """Long-only two-series allocation diagnostics. Never authorize proxy trades."""
+    if len(rows) < 30:
+        return {"available": False, "reason": "insufficient_history"}
+    n = len(rows)
+    x = [v for _, v, _ in rows]
+    y = [v for _, _, v in rows]
+    xx = n * sum(v * v for v in x) - sum(x) ** 2
+    yy = n * sum(v * v for v in y) - sum(y) ** 2
+    xy = n * sum(u * v for u, v in zip(x, y, strict=True)) - sum(x) * sum(y)
+    if min(xx, yy) <= 0 or xx * yy <= xy**2:
+        return {"available": False, "reason": "singular_covariance"}
+    with localcontext() as ctx:
+        ctx.prec = 60
+        sx, sy = D(xx).sqrt(), D(yy).sqrt()
+        weights = {
+            "equal_weight": 5000,
+            "inverse_volatility": int(BP * sy / (sx + sy)),
+            "minimum_variance": min(
+                10000, max(0, 10000 * (yy - xy) // (xx + yy - 2 * xy))
+            ),
+        }
+        results = {}
+        for method, w in weights.items():
+            v = 10000 - w
+            variance = xx * w * w + 2 * w * v * xy + yy * v * v
+            unit = D(n * (n - 1)).sqrt() * BP
+            tail = (n + 19) // 20
+            worst = sorted(w * i + v * j for i, j in zip(x, y, strict=True))[:tail]
+            results[method] = {
+                "first_weight_bps": w,
+                "vol_bps": up(D(variance).sqrt() / unit),
+                "perfect_correlation_vol_bps": up((sx * w + sy * v) / unit),
+                "es95_bps": max(0, ceil(F(-sum(worst), 10000 * tail))),
+            }
+        return {"available": True, "diagnostic_only": True, "methods": results}
 
 
 def evidence(a, data, at, feed_key):
@@ -153,7 +191,67 @@ def evidence(a, data, at, feed_key):
             len(markets) >= min(10, len(a["products"])), "insufficient_fresh_coverage"
         )
     h = stats(data["history"], at)
+    supplemental = {}
+    if a.get("controls"):
+        controls = a["controls"]
+        loss = book["equity_cents"] * controls["loss_bps"] // 10000
+        gross = a["gross_cents"]
+        if a.get("pool"):
+            for sleeve in a["pool"]["sleeves"].values():
+                gross = min(gross, sleeve["gross_cents"])
+                loss = min(loss, sleeve["loss_cents"])
+        limits = a | {"loss_cents": loss, "gross_cents": gross}
+        specs = [member(env, s) for s in a["products"]]
+        low, high = 0, min(a["ceiling_bps"], gross * 10000 // book["equity_cents"])
+        while low < high:
+            mid = (low + high + 1) // 2
+            request = D(book["equity_cents"] * mid) / BP
+            if any(stress(limits, s, book, request)["vetoes"] for s in specs):
+                high = mid - 1
+            else:
+                low = mid
+        feasible = []
+        for symbol, view in markets.items():
+            spec = member(env, symbol)
+            if all(
+                D(
+                    size(
+                        limits,
+                        spec,
+                        book,
+                        view,
+                        D(book["equity_cents"] * low)
+                        / BP
+                        / (
+                            100
+                            * max(positive(view["markPrice"]), positive(view[touch]))
+                        ),
+                        side,
+                    )["permitted"]
+                )
+                > 0
+                for side, touch in (("buy", "ask"), ("sell", "bid"))
+            ):
+                feasible.append(symbol)
+        supplemental = dict(
+            portfolio_comparison=portfolio_diagnostics(data["history"]),
+            venue_proof=proof,
+            reconciliation=dict(
+                model_exam=a["qualification"],
+                public_rules=digest(proof),
+                environment=a["environment"],
+                authority=digest(a),
+            ),
+            feasibility=dict(
+                max_bps=low,
+                loss_cents=loss,
+                gross_cents=gross,
+                two_sided_at_max=sorted(feasible),
+                required=min(len(a["products"]), 10),
+            ),
+        )
     return {
+        **supplemental,
         "input_digest": digest(data),
         "frame": data["frame"]["receipt"]["receipt_digest"],
         "rules": digest(proof),
@@ -198,6 +296,11 @@ def calculate(a, data, at, key, choice):
             "ceiling_bps": cap,
             "loss_cents": book["equity_cents"] * loss // 10000,
         }
+        if a.get("controls"):
+            require(loss == a["controls"]["loss_bps"], "changed_loss_budget")
+            bound.update(
+                {k: report["feasibility"][k] for k in ("gross_cents", "loss_cents")}
+            )
         cases = {}
         reasons = set()
         eligible = set(report["prices"])
@@ -321,6 +424,18 @@ def independent_checks(a, data, choice, report):
             ),
             "margin_disagreement",
         )
+        if a.get("controls"):
+            for scenario, jump in (("long_wipeout", 10000), ("short_squeeze", 13000)):
+                shock = F(jump + 4 * a["slippage_bps"], 10000)
+                extreme = ceil(gross * (shock + (1 + shock) * cost) + F(pool, 200))
+                row = case["stress"]["matrix"][scenario]
+                require(
+                    row["loss_cents"] == extreme
+                    and row["headroom_cents"]
+                    == pool - extreme - ceil(gross * (1 + shock) * maintenance)
+                    and extreme <= report["feasibility"]["loss_cents"],
+                    "tail_disagreement",
+                )
         verified[name] = [initial, loss, headroom]
     return {
         "tail_bps": tail,

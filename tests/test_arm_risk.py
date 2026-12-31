@@ -322,3 +322,57 @@ def test_large_paper_quarantine_and_reinstatement(tmp_path):
     clean["capture"]["signature"] = "0" * 64
     with pytest.raises(ValueError):
         calculate(a, clean, MS, key, c)
+
+
+def test_extreme_floor_and_pinned_budget(tmp_path):
+    from bt.institutional.arm_risk_study import evidence
+    from bt.institutional.arm_risk import dispatch_limits
+
+    a, data, key, c = study(tmp_path)
+    a.update(controls={"loss_bps": 200}, qualification="f" * 64)
+    f = evidence(a, data, MS, key)
+    assert 0 < f["feasibility"]["max_bps"] < 150
+    assert not f["feasibility"]["two_sided_at_max"]
+    report = calculate(a, data, MS, key, c)
+    assert report["status"] == "rejected"
+    stress_case = report["cases"]["BTCUSDT:sell"]["stress"]["matrix"]
+    assert stress_case["short_squeeze"]["loss_cents"] > 1950
+    assert stress_case["long_wipeout"]["loss_cents"] > 1500
+    with pytest.raises(ValueError, match="changed_loss_budget"):
+        calculate(a, data, MS, key, c | {"stressed_loss_bps": 199})
+    policy = c | dict(tail_floor="extreme-v1")
+    terms = dict(
+        experiment={"policy": policy},
+        paper_risk=a | dict(cluster_cents=5000, net_cents=5000),
+        max_hold_seconds=3600,
+        daily_drawdown_usdt_cents=100,
+        total_drawdown_usdt_cents=300,
+    )
+    limits = dispatch_limits(terms, D(5000), D(0), D(0))
+    spec = f["specifications"]["BTCUSDT"]
+    assert "loss" in stress(limits, spec, data["account"], D(1500))["vetoes"]
+    assert (
+        D(
+            size(limits, spec, data["account"], f["prices"]["BTCUSDT"], "1", "sell")[
+                "permitted"
+            ]
+        )
+        == 0
+    )
+
+
+def test_portfolio_diagnostics():
+    from bt.institutional.arm_risk_study import portfolio_diagnostics
+
+    rows = [[i, (-1) ** i, 2 * (-1) ** (i // 2)] for i in range(40)]
+    report = portfolio_diagnostics(rows)
+    assert report["diagnostic_only"]
+    methods = report["methods"]
+    assert methods["inverse_volatility"]["first_weight_bps"] == 6666
+    assert methods["minimum_variance"]["first_weight_bps"] == 8000
+    assert methods["equal_weight"]["first_weight_bps"] == 5000
+    assert all(
+        x["perfect_correlation_vol_bps"] >= x["vol_bps"] for x in methods.values()
+    )
+    assert not portfolio_diagnostics(rows[:5])["available"]
+    assert not portfolio_diagnostics([[i, i, i] for i in range(40)])["available"]
