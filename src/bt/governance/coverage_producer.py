@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from bt.experiments.adaptive_representation import (
     _materialize_completed_representation,
@@ -102,10 +103,17 @@ def produce_coverage(
             "close",
             "volume",
             "quote_volume",
+            "index_close",
         }:
             raise ValueError(
                 "coverage needs a field-specific availability verifier for non-OHLCV fields"
             )
+        verify_index = "index_close" in fields
+        index_fields = ["index_open", "index_high", "index_low", "index_close"]
+        if verify_index:
+            fields = sorted(set(fields).union(index_fields))
+            if not set(index_fields).issubset(pq.ParquetFile(path).schema_arrow.names):
+                raise ValueError("index_close verification requires the complete index candle")
         cursor, pieces = pd.Timestamp(start), []
         source_rows = eligible_rows = 0
         previous = None
@@ -144,6 +152,10 @@ def produce_coverage(
             valid = np.isfinite(values.to_numpy()).all(axis=1)
             valid &= (panel[["open", "high", "low", "close"]] > 0).all(axis=1)
             valid &= panel["volume"].ge(0)
+            if verify_index:
+                valid &= values[index_fields].gt(0).all(axis=1)
+                valid &= values.index_high.ge(values[["index_open", "index_close"]].max(axis=1))
+                valid &= values.index_low.le(values[["index_open", "index_close"]].min(axis=1))
             valid &= panel["high"].ge(panel[["open", "close", "low"]].max(axis=1))
             valid &= panel["low"].le(panel[["open", "close"]].min(axis=1))
             if "quote_volume" in panel:
@@ -164,6 +176,8 @@ def produce_coverage(
             "source_rows": source_rows,
             "eligible_source_rows": eligible_rows,
         }
+        if verify_index:
+            identities[symbol]["auxiliary_verifiers"] = {"index_close": "complete-index-ohlc-1m-v1"}
     materialized = _materialize_completed_representation(
         plan,
         panels,
@@ -188,6 +202,11 @@ def produce_coverage(
         "claim_boundary": "OHLCV predictor availability only; membership and reviewed requirements remain separate gates",
         "capital_or_order_authority": False,
     }
+    if any("auxiliary_verifiers" in asset for asset in identities.values()):
+        evidence["claim_boundary"] = (
+            "Complete OHLCV and requested index candle coverage only; no publication "
+            "latency, causal availability, event support or execution authority inferred"
+        )
     # The same clock is used for every member: basket coverage is an intersection.
     intervals = coverage_receipt(
         instrument=symbols[0],

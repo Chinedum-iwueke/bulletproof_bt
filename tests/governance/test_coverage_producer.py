@@ -80,6 +80,31 @@ def fixture(tmp_path):
     )
 
 
+def test_index_close_needs_valid_complete_index_bars(tmp_path):
+    args = fixture(tmp_path)
+    for receipt in args["receipts"]:
+        result = receipt["result"]
+        symbol = result["instrument"]
+        args["required_fields"][symbol].append("index_close")
+        path = tmp_path / f"{symbol}.parquet"
+        frame = pd.read_parquet(path)
+        frame["index_open"] = frame["index_close"] = 100.0
+        frame["index_low"], frame["index_high"] = 99.0, 101.0
+        if symbol == "SOLUSDT":
+            frame.loc[2, "index_close"] = 0
+            frame.loc[7, "index_close"] = 103
+            frame.loc[13, "index_close"] = float("nan")
+        frame.to_parquet(path)
+        result["panel_sha256"] = result["recovery_copy"]["content_digest"] = sha256(path.read_bytes()).hexdigest()
+    report = produce_coverage(**args)
+    assert report["assets"]["SOLUSDT"]["eligible_source_rows"] == 27
+    assert report["eligible_decisions_count"] == 2
+    assert report == produce_coverage(**args, chunk_source_rows=10)
+    args["required_fields"]["SOLUSDT"].append("unverified")
+    with pytest.raises(ValueError, match="field-specific"):
+        produce_coverage(**args)
+
+
 def test_predictor_clock_does_not_claim_membership_or_authority(tmp_path):
     args = fixture(tmp_path)
     before = deepcopy(args)

@@ -79,7 +79,13 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     assignment = json.loads(args.assignment.read_text(encoding="utf-8"))
-    document = build_batch(assignment)
+    try:
+        document = build_batch(assignment)
+    except ValueError as exc:
+        # EX_DATAERR: retry only after inputs or the verifier change.
+        import sys
+        print(f"Admission validation rejected: {exc}", file=sys.stderr)
+        return 65
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         "w", encoding="utf-8", dir=args.output.parent, delete=False
