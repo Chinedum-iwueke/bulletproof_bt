@@ -1036,3 +1036,67 @@ def test_portfolio_mandate_overlay(tmp_path, cohort):
     assert event["kind"] in ("filled", "partial"), event.get("gate")
     assert event["book"]["leverage"] == 2
     assert bool(event.get("one_step")) == (cohort == "hyro_one_step")
+
+
+@pytest.mark.parametrize("halted", [False, True])
+def test_renew_control_account(tmp_path, halted):
+    from datetime import datetime, timedelta
+
+    path = tmp_path / "account"
+    book, reopen, ctx, intent, risk, grant = fixture(path, cohort="self_managed")
+    book.submit(intent, risk, MS)
+    ack(book)
+    if halted:
+        assert (
+            book.tick(MS + 200, quote(ctx, MS + 200), manual_stop=True, **OK)["kind"]
+            == "halt"
+        )
+    else:
+        assert book.tick(NOW + 800, quote(ctx, NOW + 800), **OK)["kind"] == "expired"
+    ack(book)
+    new = deepcopy(grant["proposal"])
+    new["previous"] = book.mandate
+    terms = new["terms"]
+    terms["start"] = terms["end"]
+    terms["end"] = (
+        datetime.fromisoformat(terms["start"]) + timedelta(days=1)
+    ).isoformat()
+
+    def renew():
+        return PaperBook(
+            path,
+            new,
+            book.policy,
+            None,
+            book.env,
+            book.keys,
+            admission=mac(
+                book.keys["experiment"], "arm-a-experiment/v1:" + digest(new)
+            ),
+        )
+
+    state = book.reconcile(shutdown=True)
+    new["continuation"] = dict(
+        parent=book.mandate,
+        event=state["event_id"],
+        sequence=state["sequence"],
+        account=digest([book.agent, new["registration"], book.portfolio]),
+    )
+    new["registration"]["virtual_usdt_cents"] += 1
+    with pytest.raises(ValueError):
+        renew()
+    new["registration"]["virtual_usdt_cents"] -= 1
+    new["continuation"]["sequence"] += 1
+    with pytest.raises(ValueError):
+        renew()
+    new["continuation"]["sequence"] -= 1
+    if halted:
+        with pytest.raises(ValueError, match="unsettled account"):
+            renew()
+        return
+    assert renew().reconcile() == state
+    assert renew().reconcile() == state
+    with pytest.raises(ValueError, match="superseded"):
+        book.reconcile()
+    with pytest.raises(ValueError):
+        reopen()

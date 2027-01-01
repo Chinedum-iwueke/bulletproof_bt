@@ -175,7 +175,7 @@ class PaperBook:
                 self.exp
                 and self.exp.get("timing")
                 and 1 < len(self.symbols) <= 2048
-                and (len(self.symbols)<=100 or self.exp.get("positions"))
+                and (len(self.symbols) <= 100 or self.exp.get("positions"))
                 and (len(self.symbols) <= 8 or self.exp.get("competency_revision"))
                 and set(environment["members"]) == set(self.symbols),
                 "unsupported basket",
@@ -208,7 +208,15 @@ class PaperBook:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS paper_anchor(intent TEXT PRIMARY KEY, prices TEXT NOT NULL)"
             )
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS paper_versions(mandate TEXT PRIMARY KEY, contract TEXT NOT NULL)"
+            )
+            db.execute("""CREATE TABLE IF NOT EXISTS paper_successions(
+                id INTEGER PRIMARY KEY, portfolio TEXT, parent TEXT UNIQUE, mandate TEXT UNIQUE,
+                checkpoint TEXT, registration TEXT, terms TEXT)""")
             for name in (
+                "paper_successions",
+                "paper_versions",
                 "paper_anchor",
                 "pool_ack",
                 "experiment",
@@ -235,6 +243,118 @@ class PaperBook:
                     (self.mandate,),
                 )
             owner = db.execute("SELECT mandate FROM isolated_control").fetchone()
+            lineage = db.execute(
+                "SELECT mandate,registration FROM paper_successions WHERE portfolio=? ORDER BY id DESC LIMIT 1",
+                (self.portfolio,),
+            ).fetchone()
+            link = contract.get("continuation")
+            prior = db.execute(
+                "SELECT registration FROM experiment WHERE portfolio=?",
+                (self.portfolio,),
+            ).fetchone()
+            db.execute(
+                "INSERT OR IGNORE INTO paper_versions VALUES(?,?)",
+                (self.mandate, json.dumps(contract, sort_keys=True)),
+            )
+            if lineage or link:
+                require(
+                    link
+                    and link["account"]
+                    == digest([self.agent, contract["registration"], self.portfolio]),
+                    "different endowment",
+                )
+                require(prior and self.exp and link, "missing portfolio lineage")
+                current = lineage[0] if lineage else json.loads(prior[0])["mandate"]
+                require(
+                    not owner or owner[0] == json.loads(prior[0])["mandate"],
+                    "different account",
+                )
+                registration = json.dumps(
+                    dict(policy=policy, dossier=proof, mandate=self.mandate),
+                    sort_keys=True,
+                )
+                if current == self.mandate:
+                    require(lineage and lineage[1] == registration, "different renewal")
+                else:
+                    require(
+                        current == contract["previous"] and current == link["parent"],
+                        "superseded renewal",
+                    )
+                    registered = db.execute(
+                        "SELECT contract FROM paper_versions WHERE mandate=?",
+                        (current,),
+                    ).fetchone()
+                    require(
+                        registered and digest(json.loads(registered[0])) == current,
+                        "reopen predecessor first",
+                    )
+                    original = json.loads(registered[0])
+                    require(
+                        original["agent_id"] == self.agent
+                        and original["registration"] == contract["registration"]
+                        and original["terms"]["experiment"]["cohort"]
+                        == self.exp["cohort"]
+                        and datetime.fromisoformat(original["terms"]["end"])
+                        <= datetime.fromisoformat(terms["start"]),
+                        "invalid renewal",
+                    )
+                    row = db.execute(
+                        "SELECT payload FROM paper_events WHERE portfolio=? ORDER BY seq DESC LIMIT 1",
+                        (self.portfolio,),
+                    ).fetchone()
+                    state = json.loads(row[0]) if row else {}
+                    require(
+                        link["event"] == state.get("event_id", ZERO)
+                        and link["sequence"] == state.get("sequence", 0),
+                        "different checkpoint",
+                    )
+                    if state:
+                        require(
+                            state["agent_id"] == self.agent
+                            and state["event_id"]
+                            == digest(
+                                {k: v for k, v in state.items() if k != "event_id"}
+                            )
+                            and not (
+                                state["halt"]
+                                or D(state["remaining"])
+                                or D(state["quantity"])
+                                or portfolio.legs(state)
+                            ),
+                            "unsettled account",
+                        )
+                        require(
+                            db.execute(
+                                "SELECT 1 FROM paper_ack JOIN paper_baselines USING(event) WHERE event=? AND proof=?",
+                                (
+                                    link["event"],
+                                    mac(self.keys["execution"], "vm2:" + link["event"]),
+                                ),
+                            ).fetchone(),
+                            "unconfirmed renewal",
+                        )
+                    if db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='paper_risk'"
+                    ).fetchone():
+                        require(
+                            not db.execute(
+                                "SELECT 1 FROM paper_risk r WHERE r.portfolio=? AND NOT EXISTS (SELECT 1 FROM paper_events e WHERE e.portfolio=r.portfolio AND e.source=r.intent)",
+                                (self.portfolio,),
+                            ).fetchone(),
+                            "unsettled risk",
+                        )
+                    db.execute(
+                        "INSERT INTO paper_successions(portfolio,parent,mandate,checkpoint,registration,terms) VALUES(?,?,?,?,?,?)",
+                        (
+                            self.portfolio,
+                            current,
+                            self.mandate,
+                            link["event"],
+                            registration,
+                            json.dumps(terms, sort_keys=True),
+                        ),
+                    )
+                return
             require(
                 not owner or owner[0] == self.mandate,
                 "isolated control requires a private book",
@@ -261,6 +381,11 @@ class PaperBook:
             )
 
     def _head(self, db):
+        active = db.execute(
+            "SELECT mandate FROM paper_successions WHERE portfolio=? ORDER BY id DESC LIMIT 1",
+            (self.portfolio,),
+        ).fetchone()
+        require(not active or active[0] == self.mandate, "superseded mandate")
         row = db.execute(
             "SELECT payload FROM paper_events WHERE portfolio=? ORDER BY seq DESC LIMIT 1",
             (self.portfolio,),
@@ -1344,6 +1469,12 @@ class PaperBook:
             totals = {"quantity": "0", "entry": "0", "realized": "0", "fees": "0"}
             previous = ZERO
             prior = {}
+            versions = {}
+            for ref, raw in db.execute("SELECT mandate,contract FROM paper_versions"):
+                historic = json.loads(raw)
+                require(digest(historic) == ref, "invalid contract archive")
+                versions[ref] = historic["terms"]
+
             for payload, proof in db.execute(
                 "SELECT payload,proof FROM paper_events LEFT JOIN paper_ack USING(event) WHERE portfolio=? ORDER BY seq",
                 (self.portfolio,),
@@ -1363,7 +1494,17 @@ class PaperBook:
                     require(grant, "missing pool journal")
                     self._verify_pool(event_id, json.loads(grant[0]))
                 previous = event_id
-                if self.multi:
+                require(
+                    e["mandate"] in versions
+                    and bool(e.get("book"))
+                    == bool(
+                        (versions[e["mandate"]].get("experiment") or {}).get(
+                            "positions"
+                        )
+                    ),
+                    "ledger version",
+                )
+                if e.get("book") is not None:
                     totals.update(
                         quantity=e["quantity"],
                         entry=e["entry"],
@@ -1372,12 +1513,15 @@ class PaperBook:
                     )
                     require(
                         portfolio.transition(
-                            self.terms, self.endowment, prior, e, e["book"]["marks"]
+                            versions.get(e["mandate"], self.terms),
+                            self.endowment,
+                            prior,
+                            e,
+                            e["book"]["marks"],
                         )
                         == e["book"],
                         "portfolio mismatch",
                     )
-                    prior = e
                 elif D(e["fill_quantity"]):
                     fill(totals, D(e["fill_quantity"]), D(e["fill_price"]), D(e["fee"]))
                 require(
@@ -1386,6 +1530,7 @@ class PaperBook:
                     == D(e["realized"]) - D(e["fees"]) - D(e["funding"]),
                     "ledger mismatch",
                 )
+                prior = e
             require(not D(s["remaining"]), "working order")
             if (
                 shutdown

@@ -688,6 +688,16 @@ def paper_risk_receipt(db_path, *, intent: Intent, context, approval, keys, cloc
             row = db.execute(
                 "SELECT registration FROM experiment WHERE portfolio=?", (portfolio,)
             ).fetchone()
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='paper_successions'"
+            ).fetchone():
+                row = (
+                    db.execute(
+                        "SELECT registration FROM paper_successions WHERE portfolio=? ORDER BY id DESC LIMIT 1",
+                        (portfolio,),
+                    ).fetchone()
+                    or row
+                )
             if not row:
                 raise ValueError("candidate_not_registered")
             registration = json.loads(row[0])
