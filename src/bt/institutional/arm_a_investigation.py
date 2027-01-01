@@ -2,9 +2,16 @@
 
 from decimal import Decimal as D, localcontext
 from .receipt import digest
+import time, json, sys, subprocess, tempfile
+from pathlib import Path
+
 
 VERSION = "arm-a-study/1"
 METHODS = (
+    "trend",
+    "reversal",
+    "candles",
+    "depth",
     "structure",
     "relative",
     "positioning",
@@ -125,7 +132,70 @@ def calculation(method, row, horizon, reference=None):
     )
 
 
-def investigate(frame, receipt, requests, allowed, *, limit=4):
+def specialist(request, row, depth, now, seconds):
+    method = request["method"]
+    evidence = {}
+    if method == "depth":
+        if (
+            not depth
+            or depth["revision"] != row["revision"]
+            or not 0 <= now - depth["received"] <= 5000
+        ):
+            raise ValueError("missing depth")
+        raw = depth["raw"]
+        levels = raw["result"]
+        if (
+            raw["retCode"] != 0
+            or levels["s"] != row["symbol"]
+            or not 0 <= depth["received"] - levels["ts"] <= 5000
+        ):
+            raise ValueError("depth mismatch")
+        data = dict(method=method, bid=levels["b"], ask=levels["a"])
+        evidence = dict(
+            depth_id=digest(depth),
+            exchange_ms=levels["ts"],
+            received_ms=depth["received"],
+            scope="Up to 50 displayed levels. No queue or execution guarantee.",
+        )
+    else:
+        minute = now // 60000
+        bars = [v for v in row["bars"] if minute - 5 <= v[0] < minute]
+        if request["seconds"] != 300 or [v[0] for v in bars] != list(
+            range(minute - 5, minute)
+        ):
+            raise ValueError("incomplete")
+        data = dict(method=method, bars=bars)
+        evidence = dict(scope="Five closed sampled midpoint candles. Descriptive only.")
+    with tempfile.TemporaryDirectory() as folder:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-IS",
+                str(Path(__file__).with_name("arm_a_specialist.py").resolve()),
+            ],
+            capture_output=True,
+            input=json.dumps(data),
+            text=True,
+            timeout=seconds,
+            env={},
+            cwd=folder,
+            close_fds=True,
+            check=True,
+        )
+    return json.loads(result.stdout) | evidence
+
+
+def investigate(
+    frame,
+    receipt,
+    requests,
+    allowed,
+    *,
+    limit=4,
+    deadline=None,
+    cancelled=lambda: False,
+    depths=None,
+):
     if len(requests) > limit:
         raise ValueError("investigation budget")
     rows = {r["listing_id"]: r for r in frame["rows"]}
@@ -133,9 +203,16 @@ def investigate(frame, receipt, requests, allowed, *, limit=4):
     eligible = set((frame.get("discovery") or {}).get("eligible", []))
     reports = []
     for request in requests:
+        start = time.monotonic()
+        remaining = (deadline - start) if deadline is not None else 1
         name = request["listing"]
         method = request["method"]
-        if name not in eligible or method not in METHODS:
+        isolated = method in ("trend", "reversal", "candles", "depth")
+        if cancelled():
+            result = {"unavailable": "cancelled"}
+        elif remaining < (0.05 if isolated else 0.001):
+            result = {"unavailable": "time_budget"}
+        elif name not in eligible or method not in METHODS:
             result = {"unavailable": "outside_screen"}
         else:
             row = rows.get(name)
@@ -146,9 +223,32 @@ def investigate(frame, receipt, requests, allowed, *, limit=4):
                 try:
                     with localcontext() as ctx:
                         ctx.prec = 50
-                        result = calculation(method, row, request["seconds"], ref)
+                        if isolated:
+                            result = specialist(
+                                request,
+                                row,
+                                (depths or {}).get(name),
+                                now,
+                                min(remaining, 0.3),
+                            )
+                        else:
+                            result = calculation(method, row, request["seconds"], ref)
+                except subprocess.TimeoutExpired:
+                    result = {"unavailable": "timeout"}
+                except (OSError, subprocess.CalledProcessError):
+                    result = {"unavailable": "specialist_failed"}
                 except (KeyError, ValueError, ArithmeticError, TypeError):
                     result = {"unavailable": "insufficient_or_invalid_input"}
+        if deadline is not None:
+            if cancelled():
+                result = {"unavailable": "cancelled"}
+            elif time.monotonic() > deadline:
+                result = {"unavailable": "time_budget"}
+            result.update(
+                elapsed_ms=int(1000 * (time.monotonic() - start)),
+                route="isolated" if isolated else "direct",
+                model_calls=0,
+            )
         record = dict(
             version=VERSION,
             request=request,

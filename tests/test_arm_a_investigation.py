@@ -102,3 +102,77 @@ def test_tape_and_catalyst_replay(tmp_path):
         events.add("foreign", "a", 100, 200, "a")
     with pytest.raises(ValueError):
         events.add("calendar", "future", 300, 200, "future")
+
+
+def test_isolated_methods_limits_and_asof():
+    import time
+
+    stamp = 1200000
+    listing = "bybit:linear:ETHUSDT"
+    r = dict(
+        listing_id=listing,
+        symbol="ETHUSDT",
+        revision="e" * 64,
+        status="Trading",
+        stream="subscribed",
+        state="fresh",
+        quote={"exchange_time": stamp},
+        bars=[[i, "100", "110", "90", str(100 + i - 15)] for i in range(15, 21)],
+    )
+    f = dict(rows=[r], as_of=stamp, discovery={"eligible": [listing]})
+    req = [
+        dict(
+            listing=listing,
+            seconds=300,
+            method=m,
+            brief="Compare five recent midpoint observations",
+        )
+        for m in ("trend", "reversal", "candles", "depth")
+    ]
+    order = dict(
+        received=stamp,
+        revision=r["revision"],
+        raw=dict(
+            retCode=0,
+            result=dict(
+                ts=stamp,
+                s="ETHUSDT",
+                b=[["100", "2"], ["99", "3"]],
+                a=[["101", "3"], ["102", "1"]],
+            ),
+        ),
+    )
+
+    def run(**kwargs):
+        return [
+            row["result"]
+            for row in investigate(
+                f, "f" * 64, req, [], depths={listing: order}, **kwargs
+            )
+        ]
+
+    trend, reversal, candles, depth = run()
+    assert float(trend["slope_bp_per_min"]) == 100
+    assert 1.26 < float(reversal["last_close_z"]) < 1.27
+    assert "105" not in candles["sampled_ohlc"]
+    assert depth["bid_within_10bp_usdt"] == "200" and depth["ask_vwap"] == "101.25"
+    assert all(
+        i["unavailable"] == "time_budget" for i in run(deadline=time.monotonic() - 1)
+    )
+    assert all(i["unavailable"] == "cancelled" for i in run(cancelled=lambda: True))
+    order["received"] += 1
+    assert "unavailable" in run()[-1]
+
+
+def test_authenticated_macro(tmp_path):
+    import hmac
+    from bt.institutional.arm_a_events import Catalysts, import_release
+
+    db = Catalysts(tmp_path / "cal", ["statistics"])
+    raw = b'{"kind":"macro","identity":"cpi","published":10,"title":"Initial CPI","scheduled":1000}'
+    key = b"x" * 32
+    sig = hmac.digest(key, b"arm-news/1:statistics:" + raw, "sha256").hex()
+    import_release(db, "statistics", raw, sig, key, lambda: 20)
+    assert not db.at(19) and db.at(20)[0]["scheduled"] == 1000
+    with pytest.raises(ValueError):
+        import_release(db, "statistics", raw + b" ", sig, key, lambda: 30)

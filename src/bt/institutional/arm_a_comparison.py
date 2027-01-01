@@ -366,6 +366,22 @@ def challenge_summary(data, books, originals):
         net = sum((v["net"] for v in valid), D(0))
         result[group] = {
             "assigned": len(cases),
+            "unpriced": len(cases) - len(ids),
+            "assistance": dict(
+                Counter("+".join(c.get("seats", [])) or group for c in cases.values())
+            ),
+            "known_calls": sum(c.get("actual_calls") or 0 for c in cases.values()),
+            "unknown_usage": sum(c.get("actual_calls") is None for c in cases.values()),
+            "findings_cited": sum(c.get("used_findings", 0) for c in cases.values()),
+            "directional_agreement": dict(
+                Counter(
+                    str(v) for c in cases.values() for v in (c.get("agreement") or [])
+                )
+            ),
+            "participated": sum(
+                bool(v.get("net") or v.get("action") in ("enter", "resize", "exit"))
+                for v in valid
+            ),
             "slots_digest": digest(sorted(cases)),
             "priced": len(ids),
             "no_signal": len(ids) - len(valid),
@@ -382,7 +398,12 @@ def challenge_summary(data, books, originals):
     selected = result["challenge"]
     selected.update(
         review_ms=mean([c["review_ms"] for c in cases if "review_ms" in c]),
-        extra_reserved_cents=sum(c["reserved_cents"] * 2 // 3 for c in cases),
+        extra_reserved_cents=sum(
+            c["reserved_cents"]
+            * c.get("review_calls", 2)
+            // (1 + c.get("review_calls", 2))
+            for c in cases
+        ),
         revisions=sum(c.get("disposition") == "revise" for c in cases),
         maintained=sum(c.get("disposition") == "maintain" for c in cases),
         none_supported=sum(c.get("finding") == "none_supported" for c in cases),
@@ -394,6 +415,33 @@ def challenge_summary(data, books, originals):
     a, b = selected["mean_usdt"], result["self"]["mean_usdt"]
     result["difference_per_window_usdt"] = (
         str(D(a) - D(b)) if a is not None and b is not None else None
+    )
+    # Same UTC-day contrasts account for within-day dependence. No inference
+    # on a single day or without both assignments in each included day.
+    blocks = {}
+    for w in data["windows"]:
+        i = w["slot"]
+        if i not in priced or "cutoff" not in w:
+            continue
+        group = w["audit"]["group"]
+        blocks.setdefault(w["cutoff"] // DAY, {}).setdefault(group, []).append(
+            D(books["A"].get(i, {}).get("net", 0))
+        )
+    changes = [
+        D(mean(v["challenge"])) - D(mean(v["self"]))
+        for v in blocks.values()
+        if v.get("challenge") and v.get("self")
+    ]
+    count = len(changes)
+    se = None
+    if count >= 2:
+        avg = D(mean(changes))
+        se = str((sum((v - avg) ** 2 for v in changes) / (count * (count - 1))).sqrt())
+    result["paired_days"] = dict(
+        n=count,
+        mean_net_delta=mean(changes),
+        standard_error=se,
+        assumption="independent UTC days, equal weight, descriptive only",
     )
     costs = (data["operations"] or {}).get("challenge_evidence")
     result["after_inference_usdt"] = None

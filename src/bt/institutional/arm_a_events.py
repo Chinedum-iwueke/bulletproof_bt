@@ -152,3 +152,28 @@ class Catalysts:
             for t, v, p in data
             if json.loads(p)["source"] in self.sources
         ]
+
+
+def import_release(db, source, raw, signature, key, clock):
+    """Authenticated offline news/calendar adapters. VM1 assigns first sight."""
+    import hmac
+
+    if (
+        source == "bybit"
+        or not re.fullmatch("[A-Za-z0-9_-]{1,40}", source)
+        or len(key) < 32
+        or len(raw) > 65536
+        or not hmac.compare_digest(
+            signature,
+            hmac.digest(
+                key, b"arm-news/1:" + source.encode() + b":" + raw, "sha256"
+            ).hex(),
+        )
+    ):
+        raise ValueError("unapproved release")
+    data = json.loads(raw)
+    if data.get("kind") not in ("macro", "news") or not set(data) <= set(
+        ("identity", "published", "title", "symbols", "scheduled", "kind")
+    ):
+        raise ValueError("invalid fields")
+    db.add(source, seen=clock(), **data)
