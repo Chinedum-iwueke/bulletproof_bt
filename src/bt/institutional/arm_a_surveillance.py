@@ -210,11 +210,14 @@ def observe(
     publish,
     *,
     history=None,
+    frame_worker=None,
     stop=None,
     event_db=None,
     sources=("bybit",),
 ):
     """Run through the existing VPS1 transport only. Continue aging data during REST stalls."""
+    if history is not None and frame_worker is not None:
+        raise ValueError("Choose one history writer")
     stop = stop or threading.Event()
     streams = Streams(client)
     inventory = Coverage()
@@ -269,7 +272,10 @@ def observe(
                         if latest and 0 <= inventory.clock() - latest["as_of"] <= 180000
                         else None
                     )
-                    publish(coverage_receipt(inventory, commit, secret))
+                    if frame_worker is None:
+                        publish(coverage_receipt(inventory, commit, secret))
+                    else:
+                        publish(frame_worker(inventory, commit, secret))
                     for row in inventory.rows.values():
                         row["event"] = None
                     emit = now + 1
