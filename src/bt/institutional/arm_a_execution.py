@@ -174,7 +174,8 @@ class PaperBook:
             require(
                 self.exp
                 and self.exp.get("timing")
-                and 1 < len(self.symbols) <= 100
+                and 1 < len(self.symbols) <= 2048
+                and (len(self.symbols)<=100 or self.exp.get("positions"))
                 and (len(self.symbols) <= 8 or self.exp.get("competency_revision"))
                 and set(environment["members"]) == set(self.symbols),
                 "unsupported basket",

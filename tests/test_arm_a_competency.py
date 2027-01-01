@@ -135,3 +135,49 @@ def test_shared_capture_cannot_be_retimestamped_or_reused_after_expiry(tmp_path)
     packet["body"]["started"] += 1
     with pytest.raises(ValueError, match="mismatch"):
         replay(NOW + 60000)
+
+
+def test_bulk_catalog_revokes_bad_symbol_without_expanding_scope(tmp_path):
+    book, *_ = fixture(
+        tmp_path / "catalog", cohort="generalist", continuous=True, basket=True
+    )
+    key = book.keys["feed"]
+    names = ["T%dUSDT" % i for i in range(101)]
+    members = {}
+    for name in names:
+        spec = deepcopy(next(iter(book.env["members"].values())))
+        spec["listing"]["symbol"] = name
+        members[name] = spec
+    env = {"members": members}
+
+    class Bulk(Public):
+        broken = False
+
+        def get(self, path, query):
+            start = int(query.get("cursor", "0"))
+            items = []
+            for symbol in names[start : start + 12]:
+                if symbol == names[20]:
+                    continue
+                result = super().get(path, {"symbol": symbol})
+                items.extend(result["result"]["list"])
+            result["result"].update(
+                list=items,
+                nextPageCursor="12"
+                if self.broken
+                else str(start + 12)
+                if start + 12 < len(names)
+                else "",
+            )
+            return result
+
+    feed = Bulk(env, NOW)
+    snap = competency.capture(feed, names, lambda: NOW, key)
+    lease = competency.validate_snapshot(
+        snap, env, names, book.mandate, lambda: NOW, key, partial=True
+    )
+    assert len(lease["body"]["evidence"]) == 100
+    assert lease["body"]["exclusions"] == {names[20]: "missing"}
+    feed.broken = True
+    with pytest.raises(ValueError, match="incomplete_catalog"):
+        competency.capture(feed, names, lambda: NOW, key)

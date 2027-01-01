@@ -118,6 +118,53 @@ def verify_certificate(cert, agent, terms, now, key):
     )
 
 
+def _catalog(feed, symbols, clock, started):
+    """Resolve every page first. Never admit a tier set truncated by a bad page."""
+    rows = {s: {} for s in symbols}
+    for endpoint in ("instruments-info", "risk-limit"):
+        query = {"category": "linear"}
+        if endpoint == "instruments-info":
+            query["limit"] = 500
+        cursors = set()
+        for _ in range(200):
+            reply = feed.get("/v5/market/" + endpoint, query.copy())
+            at = clock()
+            result = reply["result"]
+            check(
+                reply["retCode"] == 0
+                and result["category"] == "linear"
+                and 0 <= at - started < REFRESH_MS
+                and abs(reply["time"] - at) <= 15000
+                and result["list"],
+                "invalid_catalog",
+            )
+            groups = {}
+            for item in result["list"]:
+                if item["symbol"] in rows:
+                    groups.setdefault(item["symbol"], []).append(item)
+            for symbol, items in groups.items():
+                check(endpoint not in rows[symbol], "ambiguous_catalog")
+                rows[symbol][endpoint] = [
+                    at,
+                    dict(
+                        retCode=0,
+                        time=reply["time"],
+                        result=dict(category="linear", list=items, nextPageCursor=""),
+                    ),
+                ]
+            cursor = result["nextPageCursor"]
+            if cursor == "":
+                break
+            check(
+                isinstance(cursor, str) and cursor not in cursors, "incomplete_catalog"
+            )
+            cursors.add(cursor)
+            query["cursor"] = cursor
+        else:
+            raise ValueError("incomplete_catalog")
+    return rows
+
+
 def capture(feed, symbols, clock, key):
     """The shared VPS1 collector needs no agent identity or trading terms."""
     started = clock()
@@ -132,9 +179,11 @@ def capture(feed, symbols, clock, key):
             row[endpoint] = [clock(), reply]
         return symbol, row
 
-    if len(symbols) > 100 or len(set(symbols)) != len(symbols):
+    if not 1 <= len(symbols) <= 2048 or len(set(symbols)) != len(symbols):
         raise ValueError("invalid subscription")
-    if len(symbols) > 8:
+    if len(symbols) > 100:
+        rows = _catalog(feed, symbols, clock, started)
+    elif len(symbols) > 8:
         with ThreadPoolExecutor(max_workers=4) as pool:
 
             def isolated(symbol):
@@ -171,6 +220,7 @@ def validate_snapshot(
     current = clock()
     check(0 <= current - started < VALID_MS, "qualification_expired")
     evidence = {}
+    exclusions = {}
 
     def validate_one(symbol):
         env = member(environment, symbol)
@@ -235,6 +285,11 @@ def validate_snapshot(
         ):
             if not partial or len(symbols) <= 8:
                 raise
+            exclusions[symbol] = (
+                "missing"
+                if len(source["rows"].get(symbol, {})) < 2
+                else "invalid_or_changed"
+            )
     check(bool(evidence), "no_valid_specifications")
     check(current <= clock() < started + VALID_MS, "qualification_expired")
     body = {
@@ -243,6 +298,7 @@ def validate_snapshot(
         "observed_ms": started,
         "expires_ms": started + VALID_MS,
         "evidence": evidence,
+        **({"exclusions": exclusions} if exclusions else {}),
     }
     return {"body": body, "signature": signature(key, "arm-a-public-spec/v1", body)}
 
