@@ -376,3 +376,19 @@ def test_portfolio_diagnostics():
     )
     assert not portfolio_diagnostics(rows[:5])["available"]
     assert not portfolio_diagnostics([[i, i, i] for i in range(40)])["available"]
+
+
+@pytest.mark.parametrize("side,exit_side", [("buy", "bid"), ("sell", "ask")])
+def test_managed_lot_requires_exit_depth(tmp_path, side, exit_side):
+    a, data, _, _ = study(tmp_path)
+    a.update(controls={"loss_bps": 8000}, loss_cents=4000)
+    env = data["environment"]["members"]["BTCUSDT"]
+    view = dict(markPrice="100", ask="100", bid="99.9", ask_size="10", bid_size="10")
+    view[exit_side + "_size"] = "0.15"
+    result = size(a, env, data["account"], view, "1", side)
+    assert D(result["permitted"]) == D("0.1")
+    assert result["binding"] == "exit_depth"
+    account = data["account"] | {"quantity": "0.1" if side == "buy" else "-0.1"}
+    assert D(size(a, env, account, view, "1", side)["permitted"]) == 0
+    view[exit_side + "_size"] = "0.3"
+    assert D(size(a, env, account, view, "1", side)["permitted"]) == D("0.2")

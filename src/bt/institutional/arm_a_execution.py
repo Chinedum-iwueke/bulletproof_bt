@@ -1321,6 +1321,15 @@ class PaperBook:
             ) * tick
             available = positive(view[side + "_size"]) // step * step
             if (
+                managed_risk.managed(self.terms)
+                and self.terms["experiment"]["policy"].get("tail_floor")
+                and not s["protecting"]
+                and held * remaining >= 0
+            ):
+                exit_size = positive(view["bid_size" if buy else "ask_size"])
+                exit_room = max(D(0), exit_size - abs(held)) // step * step
+                available = min(available, exit_room)
+            if (
                 price <= 0
                 or not available
                 or (

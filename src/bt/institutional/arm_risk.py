@@ -245,6 +245,15 @@ def size(a, env, account, view, requested, side):
             "depth": positive(view[touch + "_size"]),
             "maximum_lot": positive(lot["maxOrderQty"]),
         }
+        if a.get("controls"):
+            # An increase must leave room to unwind the entire leg at the
+            # current opposite touch. Future liquidity is never guaranteed.
+            exit_side = "bid" if side == "buy" else "ask"
+            caps["exit_depth"] = max(
+                D(0),
+                positive(view[exit_side + "_size"])
+                - abs(number(account.get("quantity", "0"))),
+            )
         require(caps["request"] >= 0, "negative_request")
         unit = max(mark, price) * 100 * step
         high = int(min(caps.values()) // step)
@@ -334,6 +343,7 @@ def evaluate_increment(terms, env, account, view, quantity, side, agent=None):
     book = {
         "equity_cents": equity,
         "held_cents": held,
+        "quantity": account["quantity"],
         "free_cents": max(D(0), equity - held),
         "pending_cents": number(account["pending_gross"]) * 100,
         "reserved_cents": number(account["other_gross"]) * 100,

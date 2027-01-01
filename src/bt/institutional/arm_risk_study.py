@@ -398,6 +398,9 @@ def independent_checks(a, data, choice, report):
             depth = F(
                 report["prices"][symbol]["ask_size" if side == "buy" else "bid_size"]
             )
+            if a.get("controls"):
+                exit_field = "bid_size" if side == "buy" else "ask_size"
+                depth = min(depth, F(report["prices"][symbol][exit_field]))
             require(
                 q % F(lot["qtyStep"]) == 0
                 and q <= depth
