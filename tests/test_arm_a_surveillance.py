@@ -103,3 +103,44 @@ def test_rollover_replaces_only_complete_snapshots():
     pool.project(c)
     assert pool.parts == [new] and old.stop.is_set() and not new.stop.is_set()
     pool.close()
+
+
+def test_day_of_rolling_features(tmp_path):
+    from bt.institutional.arm_a_history import History, HORIZONS
+    import pytest
+
+    c = example()
+    c.subscribe([KEY])
+    h = History(tmp_path / "day")
+    h.db.execute("PRAGMA synchronous=OFF")  # Disposable clock simulation only
+    for i in range(0, 86401, 2):
+        stamp = NOW + i * 1000
+        c.clock = lambda: stamp
+        c.last_scan["linear"] = stamp
+        c.stream(
+            dict(
+                topic="tickers.BTCUSDT",
+                type="snapshot",
+                cs=i + 1,
+                ts=stamp,
+                data=dict(
+                    TICK,
+                    bid1Price="99",
+                    ask1Price="101",
+                    openInterest="10",
+                    volume24h="100",
+                ),
+            )
+        )
+        h.record(c)
+    windows = c.rows[KEY]["research"]["windows"]
+    assert all(windows[str(t)]["state"] == "ok" for t in HORIZONS)
+    assert windows["86400"]["from_ms"] == NOW
+    assert h.db.execute("select count(*) from samples").fetchone()[0] < 1700
+    h.close()
+    h = History(tmp_path / "day")
+    h.db.execute("PRAGMA synchronous=OFF")  # Disposable clock simulation only
+    c.clock = lambda: stamp - 1
+    with pytest.raises(ValueError, match="regression"):
+        h.record(c)
+    h.close()

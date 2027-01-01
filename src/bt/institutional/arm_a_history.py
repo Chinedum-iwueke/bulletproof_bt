@@ -61,6 +61,7 @@ class History:
         self.db.execute("CREATE INDEX IF NOT EXISTS retention ON samples(step,bucket)")
         self.last = {}
         self.cleaned = 0
+        self.latest = self.db.execute("SELECT coalesce(max(at),0) FROM samples").fetchone()[0]
 
     def close(self):
         self.db.close()
@@ -121,8 +122,9 @@ class History:
 
     def record(self, inventory):
         now = inventory.clock()
-        if now < self.cleaned:
+        if now < self.latest:
             raise ValueError("history clock regression")
+        self.latest = now
         with self.db:
             if now - self.cleaned >= 60000:
                 for step, retention in LEVELS:

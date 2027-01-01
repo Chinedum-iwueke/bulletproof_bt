@@ -351,6 +351,7 @@ class Coverage:
             group["reasons"] = dict(group["reasons"])
         return dict(
             schema="arm-a-002/v1",
+            **({"catalysts": self.catalysts} if getattr(self,"catalysts",None) else {}),
             as_of=now,
             inventory=health,
             groups=groups,

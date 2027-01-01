@@ -29,6 +29,7 @@ class PublicFeed:
         if path not in (
             "/v5/market/instruments-info",
             "/v5/market/tickers",
+            "/v5/announcements/index",
             "/v5/market/risk-limit",
         ):
             raise ValueError("Public market endpoints only")

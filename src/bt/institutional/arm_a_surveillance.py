@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 import websocket
 
 from .arm_a import Coverage, coverage_receipt
+from .arm_a_events import Liquidations
 
 
 def universe(snapshot):
@@ -28,6 +29,7 @@ class Partition:
         self.book.rows = {k: deepcopy(inventory.rows[k]) for k in keys}
         self.book.subscribe(keys)
         self.keys = {k: inventory.rows[k]["revision"] for k in keys}
+        self.liquidations = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.expires = float("inf")
@@ -45,6 +47,11 @@ class Partition:
                 ]
                 with self.lock:
                     self.book.subscribe(self.keys)
+                    self.liquidations = {k: Liquidations() for k in self.keys}
+                topics += [
+                    "allLiquidation." + self.book.rows[k]["symbol"]
+                    for k in sorted(self.keys)
+                ]
                 ws.send(json.dumps({"op": "subscribe", "args": topics}))
                 start = heartbeat = last = time.monotonic()
                 self.expires = start + 60
@@ -62,9 +69,21 @@ class Partition:
                     last = time.monotonic()
                     if msg.get("success") is False:
                         raise ConnectionError("subscription refused")
+                    if msg.get("op") == "subscribe" and msg.get("success") is True:
+                        with self.lock:
+                            for tape in self.liquidations.values():
+                                tape.start = self.book.clock()
                     if not msg.get("topic"):
                         continue
                     with self.lock:
+                        if msg["topic"].startswith("allLiquidation."):
+                            k = "bybit:linear:" + msg["topic"].split(".", 1)[1]
+                            try:
+                                self.liquidations[k].ingest(msg, self.book.clock())
+                            except (ValueError, KeyError, TypeError, ArithmeticError):
+                                if k in self.liquidations:
+                                    self.liquidations[k].start = None
+                            continue
                         self.book.stream(msg)
                         key = "bybit:linear:" + msg["data"]["symbol"]
                         self.book.rows[key]["stream_ms"] = int(msg["ts"])
@@ -103,6 +122,11 @@ class Partition:
                 for field in ("stream", "sequence", "quote", "event", "bars"):
                     target[field] = deepcopy(live[field])
                 live["event"] = None
+                target.pop("liquidations", None)
+                if key in self.liquidations and live["stream"] == "subscribed":
+                    sample = self.liquidations[key].sample(self.book.clock())
+                    if sample:
+                        target["liquidations"] = sample
                 target["stream_ms"] = (
                     live.get("stream_ms") if live["stream"] == "subscribed" else None
                 )
@@ -178,17 +202,52 @@ class Streams:
             part.thread.join(max(0, end - time.monotonic()))
 
 
-def observe(client, refresh, secret, commit, publish, *, history=None, stop=None):
+def observe(
+    client,
+    refresh,
+    secret,
+    commit,
+    publish,
+    *,
+    history=None,
+    stop=None,
+    event_db=None,
+    sources=("bybit",),
+):
     """Run through the existing VPS1 transport only. Continue aging data during REST stalls."""
     stop = stop or threading.Event()
     streams = Streams(client)
     inventory = Coverage()
     scan = broad = emit = 0
     pending = None
-    with ThreadPoolExecutor(max_workers=1) as pool:
+
+    def catalysts():
+        from .arm_a_events import Catalysts
+
+        events = Catalysts(event_db, sources)
+        try:
+            at = (
+                events.fetch(client, inventory.clock)
+                if "bybit" in sources
+                else inventory.clock()
+            )
+            return {"as_of": at, "events": events.at(at)}
+        finally:
+            events.db.close()
+
+    calendar = None
+    renew = 0
+    latest = None
+    with ThreadPoolExecutor(max_workers=2) as pool:
         try:
             while not stop.is_set():
                 now = time.monotonic()
+                if event_db and calendar is None and now >= renew:
+                    calendar = pool.submit(catalysts)
+                    renew = now + 120
+                if calendar and calendar.done():
+                    latest = None if calendar.exception() else calendar.result()
+                    calendar = None
                 if pending is None and now >= broad:
                     copy = deepcopy(inventory)
                     for row in copy.rows.values():
@@ -205,6 +264,11 @@ def observe(client, refresh, secret, commit, publish, *, history=None, stop=None
                     streams.project(inventory)
                     if history:
                         history.record(inventory)
+                    inventory.catalysts = (
+                        latest
+                        if latest and 0 <= inventory.clock() - latest["as_of"] <= 180000
+                        else None
+                    )
                     publish(coverage_receipt(inventory, commit, secret))
                     for row in inventory.rows.values():
                         row["event"] = None
